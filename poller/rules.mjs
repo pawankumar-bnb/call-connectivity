@@ -1,0 +1,244 @@
+// Pure logic for the monitor: shaping Metabase rows, spotting status changes worth an alert,
+// fleet-wide banners and the summary. No I/O here, so it is unit-tested (poller/test).
+
+export const STATUS_ORDER = ['DOWN', 'CONNECTIVITY', 'SPAM_RISK', 'WATCH', 'HEALTHY', 'LOW_VOLUME', 'IDLE'];
+export const PROBLEM = new Set(['DOWN', 'CONNECTIVITY', 'SPAM_RISK']);
+const OUTAGE = new Set(['DOWN', 'CONNECTIVITY']);
+
+/** How long before the same number may alert again for the same status. */
+export const REALERT_MS = {
+  DOWN: 60 * 60e3,
+  CONNECTIVITY: 3 * 60 * 60e3,
+  SPAM_RISK: 24 * 60 * 60e3,
+};
+
+const MIN = 60e3;
+
+/** Metabase `data.cols` + `data.rows` -> array of plain objects. */
+export function rowsToObjects(cols, rows) {
+  const names = cols.map((c) => (typeof c === 'string' ? c : c.name));
+  return rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i]])));
+}
+
+const NUMERIC = /^(dials|answered|failed|fast_failed|busy|no_answer|canceled|short_answered|talk_seconds|answer_pct|fail_pct|busy_pct|z_|score|fail_streak|streak_callees|rang_streak|status_rank)/;
+
+/** One number_health.sql row -> the shape the dashboard reads. Unknown columns are dropped. */
+export function shapeNumber(row) {
+  const out = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (k.endsWith('_encrypted')) continue;
+    if (k === 'trend_14d') {
+      out.trend = String(v || '')
+        .split(',')
+        .filter(Boolean)
+        .map((t) => t.split(':').map(Number));
+    } else if (NUMERIC.test(k)) {
+      out[k] = v === null || v === undefined || v === '' ? null : Number(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  out.exo_phone = String(out.exo_phone ?? '');
+  return out;
+}
+
+export function shapeTimeline(rows) {
+  return rows.map((r) => {
+    const o = { bucket: r.bucket };
+    for (const k of ['dials', 'answered', 'failed', 'busy', 'active_numbers', 'dials_week_ago', 'answered_week_ago', 'failed_week_ago']) {
+      o[k] = Number(r[k] || 0);
+    }
+    return o;
+  });
+}
+
+/** 'YYYY-MM-DD HH:MM[:SS]' in IST -> epoch ms. */
+export function istToMs(s) {
+  if (!s) return NaN;
+  const [d, t = '00:00'] = String(s).split(' ');
+  const hms = t.length === 5 ? `${t}:00` : t;
+  return Date.parse(`${d}T${hms}+05:30`);
+}
+
+function istMinuteOfDay(ms) {
+  const d = new Date(ms + 330 * MIN);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+export const pct = (x) => (x === null || x === undefined || !Number.isFinite(x) ? '–' : `${Math.round(x * 100)}%`);
+
+export function summarize(numbers) {
+  const counts = Object.fromEntries(STATUS_ORDER.map((s) => [s, 0]));
+  let d = 0, a = 0, f = 0, nb = 0, anb = 0, fnb = 0;
+  for (const n of numbers) {
+    counts[n.status] = (counts[n.status] || 0) + 1;
+    d += n.dials_today || 0;
+    a += n.answered_today || 0;
+    f += n.failed_today || 0;
+    const w = n.dials_normal_window || 0;
+    if (w && n.answer_pct_normal !== null) { nb += w; anb += w * n.answer_pct_normal; fnb += w * (n.fail_pct_normal || 0); }
+  }
+  return {
+    counts,
+    total: numbers.length,
+    active_today: numbers.filter((n) => (n.dials_today || 0) > 0).length,
+    dials_today: d,
+    answer_pct_today: d ? (100 * a) / d : null,
+    fail_pct_today: d ? (100 * f) / d : null,
+    answer_pct_normal: nb ? anb / nb : null,
+    fail_pct_normal: nb ? fnb / nb : null,
+  };
+}
+
+/**
+ * Compare this cycle's numbers with the previous snapshot's.
+ * Returns the status changes (for the dashboard's history), the subset worth a message, and the
+ * updated throttle state.
+ * - A number alerts when it enters DOWN / CONNECTIVITY / SPAM_RISK, at most once per REALERT_MS for
+ *   that status, unless a recovery was announced since (then the team must hear it broke again).
+ * - After an outage alert (DOWN / CONNECTIVITY), recovery is announced once the number has stayed out
+ *   of both for RECOVERY_CONFIRM_MS, so a number flapping between states doesn't flood the channel.
+ */
+export const RECOVERY_CONFIRM_MS = 15 * MIN;
+
+export function diffStatuses(prevNumbers, numbers, alertState = {}, nowIso = new Date().toISOString()) {
+  const now = Date.parse(nowIso);
+  const prevBy = new Map((prevNumbers || []).map((n) => [n.exo_phone, n]));
+  const state = { ...alertState };
+  const events = [];
+  const alerts = [];
+  const time = (k) => (state[k] ? Date.parse(state[k]) : 0);
+
+  for (const n of numbers) {
+    const num = n.exo_phone;
+    const p = prevBy.get(num);
+    const from = p ? p.status : null;
+
+    if (from !== n.status && (p || PROBLEM.has(n.status))) { // a fine number seen for the first time: nothing to say
+      const ev = { at: nowIso, num, from, to: n.status, reasons: n.reasons || '' };
+      events.push(ev);
+      if (PROBLEM.has(n.status)) {
+        const key = `${num}|${n.status}`;
+        const last = time(key);
+        if (now - last >= REALERT_MS[n.status] || time(`recovered|${key}`) > last) {
+          alerts.push({ kind: 'problem', ...ev });
+          state[key] = nowIso;
+        }
+      }
+    }
+
+    // Recovery: only for outages we alerted on and haven't announced as recovered yet.
+    const pendingKey = `pending|${num}`;
+    if (OUTAGE.has(n.status)) { delete state[pendingKey]; continue; }
+    const open = [...OUTAGE].filter((s) => time(`${num}|${s}`) > time(`recovered|${num}|${s}`));
+    if (!open.length) { delete state[pendingKey]; continue; }
+    if (!state[pendingKey]) state[pendingKey] = nowIso;
+    if (now - time(pendingKey) >= RECOVERY_CONFIRM_MS) {
+      const was = open.sort((a, b) => time(`${num}|${b}`) - time(`${num}|${a}`))[0];
+      alerts.push({ kind: 'recovered', at: nowIso, num, from: was, to: n.status, reasons: n.reasons || '' });
+      for (const s of open) state[`recovered|${num}|${s}`] = nowIso;
+      delete state[pendingKey];
+    }
+  }
+
+  // Forget throttle entries older than two days.
+  for (const [k, v] of Object.entries(state)) if (now - Date.parse(v) > 2 * 24 * 60 * MIN) delete state[k];
+  return { events, alerts, alertState: state };
+}
+
+/**
+ * Fleet-wide conditions, from the 15-minute timeline and the newest call in the data.
+ * Each banner: { code, level: 'critical' | 'serious' | 'warning', title, detail }.
+ */
+export function fleetBanners(timeline, dataAsOfMs, nowIso = new Date().toISOString()) {
+  const now = Date.parse(nowIso);
+  const mod = istMinuteOfDay(now);
+  const working = mod >= 10 * 60 && mod <= 19 * 60 + 30; // 10:00-19:30 IST
+  const banners = [];
+
+  if (working && Number.isFinite(dataAsOfMs) && now - dataAsOfMs > 20 * MIN) {
+    const mins = Math.round((now - dataAsOfMs) / MIN);
+    banners.push({
+      code: 'STALE_SOURCE',
+      level: 'serious',
+      title: `No new calls recorded for ${mins} minutes`,
+      detail: 'Either nobody is dialling, or call data has stopped reaching Metabase (Exotel callbacks or the sync). Check with the dialer / tech team.',
+    });
+  }
+
+  const rows = timeline || [];
+  const recent = rows.filter((r) => istToMs(r.bucket) > now - 45 * MIN); // ~ the last 30-45 minutes
+  const sum = (list, k) => list.reduce((s, r) => s + (r[k] || 0), 0);
+  const d = sum(recent, 'dials');
+  const f = sum(recent, 'failed');
+  const dw = sum(recent, 'dials_week_ago');
+  const fw = sum(recent, 'failed_week_ago');
+  const earlier = rows.filter((r) => !recent.includes(r));
+  const de = sum(earlier, 'dials');
+  const base = dw >= 60 ? fw / dw : de >= 200 ? sum(earlier, 'failed') / de : null;
+
+  if (d >= 60 && base !== null) {
+    const rate = f / d;
+    if (rate >= Math.max(2 * base, base + 0.15)) {
+      banners.push({
+        code: 'FLEET_FAILURES',
+        level: 'critical',
+        title: `${pct(rate)} of calls are failing across all numbers (last 30–45 min)`,
+        detail: `Normal for this time is about ${pct(base)}. When every number fails at once the cause is usually Exotel or a carrier rather than individual numbers: raise it with Exotel support straight away.`,
+      });
+    }
+  }
+
+  if (working && dw >= 100 && d < 0.25 * dw) {
+    banners.push({
+      code: 'VOLUME_DROP',
+      level: 'warning',
+      title: `Calling volume is ${pct(d / dw)} of last week's at this hour`,
+      detail: 'Could be a holiday or a team meeting, or the dialer / Exotel integration has stopped placing calls.',
+    });
+  }
+  return banners;
+}
+
+/** New fleet banners that should be announced (throttled to once an hour per code). */
+export function bannerAlerts(prevBanners, banners, alertState, nowIso) {
+  const now = Date.parse(nowIso);
+  const had = new Set((prevBanners || []).map((b) => b.code));
+  const out = [];
+  for (const b of banners) {
+    const key = `fleet|${b.code}`;
+    const last = alertState[key] ? Date.parse(alertState[key]) : 0;
+    if (!had.has(b.code) && now - last >= 60 * MIN) {
+      out.push(b);
+      alertState[key] = nowIso;
+    }
+  }
+  return out;
+}
+
+export function formatPhone(raw) {
+  const s = String(raw || '').replace(/\D/g, '');
+  if (s.length === 11 && s.startsWith('0')) return `${s.slice(0, 3)} ${s.slice(3, 7)} ${s.slice(7)}`;
+  if (s.length === 12 && s.startsWith('91')) return `+91 ${s.slice(2, 7)} ${s.slice(7)}`;
+  if (s.length === 10) return `${s.slice(0, 5)} ${s.slice(5)}`;
+  return String(raw || '');
+}
+
+const LABEL = { DOWN: 'DOWN', CONNECTIVITY: 'Connectivity issue', SPAM_RISK: 'Spam risk', WATCH: 'Watch', HEALTHY: 'Healthy', LOW_VOLUME: 'Low volume', IDLE: 'Idle' };
+const ICON = { DOWN: '🔴', CONNECTIVITY: '🟠', SPAM_RISK: '🟣' };
+
+/** One plain-text message (Slack / Google Chat both render *bold*) for a cycle's alerts. */
+export function formatMessage(alerts, banners, siteUrl) {
+  if (!alerts.length && !banners.length) return null;
+  const lines = [];
+  for (const b of banners) lines.push(`${b.level === 'critical' ? '🚨' : '⚠️'} *${b.title}*\n${b.detail}`);
+  const problems = alerts.filter((a) => a.kind === 'problem');
+  const recovered = alerts.filter((a) => a.kind === 'recovered');
+  for (const a of problems.slice(0, 15)) {
+    lines.push(`${ICON[a.to] || '•'} *${formatPhone(a.num)}* → ${LABEL[a.to]}${a.reasons ? ` — ${a.reasons}` : ''}`);
+  }
+  if (problems.length > 15) lines.push(`…and ${problems.length - 15} more`);
+  if (recovered.length) lines.push(`✅ Recovered: ${recovered.map((a) => `${formatPhone(a.num)} (was ${LABEL[a.from]})`).join(', ')}`);
+  if (siteUrl) lines.push(`Dashboard: ${siteUrl}`);
+  return lines.join('\n');
+}

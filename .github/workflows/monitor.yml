@@ -1,0 +1,77 @@
+# Every few minutes: query Metabase, send alerts, publish the encrypted snapshot + dashboard to GitHub Pages.
+# The repository is public, so this job prints counts only and never call data (see poller/poll.mjs).
+name: monitor
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/5 3-16 * * *'          # every 5 min, 08:30–22:25 IST (GitHub may delay scheduled runs)
+    - cron: '*/30 0-2,17-23 * * *'    # every 30 min overnight
+  workflow_dispatch:
+
+permissions:
+  contents: write    # only for the keep-alive commit below
+  pages: write
+  id-token: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Test rules
+        if: github.event_name != 'schedule'
+        run: npm test
+
+      - name: Build site
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp -R web/. _site/
+
+      - name: Check numbers and send alerts
+        env:
+          METABASE_URL: ${{ vars.METABASE_URL }}
+          METABASE_DB_ID: ${{ vars.METABASE_DB_ID }}
+          METABASE_API_KEY: ${{ secrets.METABASE_API_KEY }}
+          DASHBOARD_PASSPHRASE: ${{ secrets.DASHBOARD_PASSPHRASE }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GCHAT_WEBHOOK_URL: ${{ secrets.GCHAT_WEBHOOK_URL }}
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          OUT_DIR: _site
+        run: node poller/poll.mjs
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+      # GitHub switches off scheduled workflows in public repositories after 60 days without a commit.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit --allow-empty -m 'chore: keep scheduled monitor alive'
+            git push
+          fi

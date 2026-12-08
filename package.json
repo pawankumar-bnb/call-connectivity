@@ -1,0 +1,13 @@
+{
+  "name": "call-connectivity",
+  "private": true,
+  "description": "Live connectivity and spam-risk monitor for Exotel caller numbers, fed from Metabase",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test poller/test/*.test.mjs",
+    "poll": "node poller/poll.mjs",
+    "poll:dry": "node poller/poll.mjs --dry-run",
+    "serve": "node poller/serve.mjs"
+  }
+}
