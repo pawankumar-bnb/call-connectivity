@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 10
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy3.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
 
@@ -68,7 +68,24 @@ jobs:
         with:
           path: _site
 
+      # GitHub's artifact list can lag a few seconds behind the upload ("Found 0 artifact(s)"), so retry.
       - id: deploy
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - if: steps.deploy.outcome == 'failure'
+        run: sleep 20
+
+      - id: deploy2
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - if: steps.deploy2.outcome == 'failure'
+        run: sleep 60
+
+      - id: deploy3
+        if: steps.deploy2.outcome == 'failure'
         uses: actions/deploy-pages@v5
 
       # GitHub switches off scheduled workflows in public repositories after 60 days without a commit.
