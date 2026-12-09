@@ -1,7 +1,8 @@
 # Caller number health
 
-A live dashboard and alerting for the ~200 Exotel caller numbers (ExoPhones) the sales team dials from.
-For every number it answers two questions, every 5 minutes:
+A live dashboard and alerting for the caller numbers the sales team dials from: the **IS team**'s Exotel
+numbers (ExoPhones) and the **AI calling** agents' numbers. For every number it answers two questions,
+every hour:
 
 - **Is it getting through?** (connectivity: failed calls, numbers rejected by the network)
 - **Are customers still picking up?** (spam risk: answer rate falling the way it does once a number is labelled spam)
@@ -10,18 +11,23 @@ For every number it answers two questions, every 5 minutes:
 **Demo with fake data:** https://pawankumar-bnb.github.io/call-connectivity/?demo
 
 It costs nothing to run: Metabase (already in place) is the data source, GitHub Actions does the polling,
-and GitHub Pages hosts the page.
+GitHub Pages hosts the page, and a Mac kicks off the check every hour.
+
+The top of the dashboard answers **how many numbers each team needs to refresh**: spam-risk numbers
+(rest or replace them), plus numbers to raise with the provider (down / connectivity) and a watch list.
 
 ## How it works
 
 ```
-Exotel ──(call records)──▶ Metabase · public.exotel_legs_details
-                                   │  every 5 min (08:30–22:30 IST; every 30 min overnight)
+Exotel ──▶ Metabase · exotel_legs_details   (IS team)
+AI agents ──▶ Metabase · ai_call_details    (AI calling)
+                                   │  every hour: a Mac runs `gh workflow run` (mac/install.sh),
+                                   │  plus GitHub's own schedule as a best-effort backup
                                    ▼
                     GitHub Actions: poller/poll.mjs
                      ├─ runs sql/number_health.sql + sql/fleet_timeline.sql through the Metabase API
                      ├─ compares with the last snapshot → status changes
-                     ├─ Slack / Google Chat alert when a number breaks or recovers (optional)
+                     ├─ e-mail when numbers newly turn spam risk; Slack / Google Chat alerts (optional)
                      └─ encrypts the snapshot with the team passphrase → GitHub Pages
                                    │
                                    ▼
@@ -31,7 +37,8 @@ Exotel ──(call records)──▶ Metabase · public.exotel_legs_details
 **This repository and its Pages site are public, so nothing readable is ever published.** The snapshot
 is gzipped and sealed with AES-256-GCM under a key derived from `DASHBOARD_PASSPHRASE` (PBKDF2-SHA256,
 310,000 rounds); without the passphrase the file is noise. Workflow logs print counts only, never numbers.
-Use a long random passphrase: it is the whole of the protection.
+Use a long random passphrase: it is the whole of the protection. E-mail addresses and mail passwords are
+GitHub secrets, never in the code.
 
 All the judgement lives in [`sql/number_health.sql`](sql/number_health.sql), with comments, and with
 its thresholds together in its `cfg` block. The same rules are saved in Metabase as
@@ -39,17 +46,24 @@ its thresholds together in its `cfg` block. The same rules are saved in Metabase
 
 ## What each status means
 
-Only the **customer leg** of each call counts (`origin = 'outbound-dial'`, where the customer sees the
-ExoPhone). Calls our agent cancelled before the customer answered are left out of every rate. “Normal”
-means *this number, the same hours of the day, over the previous 7 days*; a number with too little
-history is compared with the whole fleet instead. A rate is only flagged when the gap is too big to be
-chance (a binomial z-score), so a quiet number isn't flagged over a handful of calls.
+**IS team:** only the **customer leg** of each Exotel call counts (`origin = 'outbound-dial'`, where the
+customer sees the ExoPhone). **AI calling:** the agents' outbound calls in `ai_call_details`, with the
+provider's result mapped to the same outcomes (completed with talk time → answered; SIP 480/408 →
+no answer; 486 → busy; other rejections such as 404/403/5xx → failed; pending → left out). Calls cancelled
+before the customer answered are left out of every rate.
+
+Two rates, kept apart so a broken line isn't mistaken for a spam label: the **failure rate** (failed ÷ all
+calls) drives connectivity checks, and the **answer rate** (answered ÷ calls that actually rang) drives
+spam checks. “Normal” means *this number, the same hours of the day, over the previous 7 days*; a number
+with too little history is compared with its team instead. “Rest of team” comparisons leave the number
+itself out. A rate is only flagged when the gap is too big to be chance (a binomial z-score), so a quiet
+number isn't flagged over a handful of calls.
 
 | Status | Rule (any one is enough) | What to do |
 |---|---|---|
-| 🔴 **Down** | 8+ failed calls in a row to 5+ different customers, the last within 30 min · or 80% of the last hour's calls failed (8+ calls) | Move agents off the number now; test-call it; raise a ticket with Exotel |
-| 🟠 **Connectivity issue** | Failures today ≥ 2× normal (and +15 pts, z ≥ 3) · or many calls rejected by the network within 5 s | Usually a carrier or operator restriction on the number: ask Exotel |
-| 🟣 **Spam risk** | Answer rate, last 3 days ≤ 60% of days 4–28 · today ≤ 50% of normal · 7-day rate ≤ 50% of the fleet's · 20 calls in a row rang with no answer · a jump in rejected (busy) calls | Check the number on a phone with Truecaller; rest it 2–4 weeks or ask Exotel to replace it |
+| 🔴 **Down** | 8+ failed calls in a row to 5+ different customers, the last within 30 min · or 80% of the last hour's calls failed (8+ calls) | Move agents off the number now; test-call it; raise a ticket with the provider |
+| 🟠 **Connectivity issue** | Failures today ≥ 2× normal (and +15 pts, z ≥ 3) · many calls rejected by the network within 5 s · or 50%+ of the week's calls failing while the rest of the team is 25+ pts lower | Usually a carrier or operator restriction, or a provisioning error: ask the provider |
+| 🟣 **Spam risk** | Answer rate, last 3 days ≤ 75% of days 4–28 · last 7 days ≤ 75% of days 8–28 · today ≤ 60% of normal · 7-day rate ≤ 65% of the rest of the team · 15 calls in a row rang with no answer · a jump in rejected (busy) calls (each with z ≤ −2) | **Refresh:** check it on a phone with Truecaller; rest it 2–4 weeks or ask the provider to replace it |
 | 🟡 **Watch** | A milder version of any of the above | Nothing yet; it turns red if it gets worse |
 | 🟢 **Healthy** | 15+ calls today and nothing unusual | – |
 | ⚪ **Low volume** | Under 15 calls today: too few to judge today (3- and 7-day checks still apply) | – |
@@ -60,11 +74,22 @@ incident), when call volume collapses against last week, or when no new calls ha
 20+ minutes in working hours (the data feed may have stopped).
 
 Backtest on the last 14 days of data: 13 numbers had runs of 8+ failed calls in a row (the longest was
-60), which is the outage pattern the **Down** rule catches.
+60), which is the outage pattern the **Down** rule catches. On 9 Dec 2026 the eased spam rules flagged 11
+numbers (10 IS, 1 AI) where the first version flagged 1.
+
+### Hidden numbers (`#a1b2c3`)
+
+If Metabase hides `exo_phone` / `caller_no` from the API key's group, it returns a 64-character code
+instead of the number, and the dashboard and alerts show its first six characters. To see real numbers,
+a Metabase admin unmasks `exotel_legs_details.exo_phone` and `ai_call_details.caller_no` for the group
+the API key belongs to (or issues a key in a group that sees them). Nothing in this repository changes;
+real numbers appear on the next run, inside the encrypted snapshot only.
 
 ### Alerts
 
-A message goes to Slack and/or Google Chat when a number becomes Down, Connectivity issue or Spam risk.
+An **e-mail** goes out when one or more numbers newly turn **Spam risk**, listing them with their team and
+the reason, plus each team's refresh count. A message goes to Slack and/or Google Chat (if set up) when a
+number becomes Down, Connectivity issue or Spam risk.
 The same number re-alerts at most once an hour (Down), every 3 hours (Connectivity) or once a day
 (Spam risk), unless a recovery was announced in between. A recovery is announced once the number has
 stayed out of Down / Connectivity for 15 minutes, so a flapping number doesn't flood the channel.
@@ -77,8 +102,8 @@ shell history.
 
 1. **Metabase API key.** A Metabase admin creates one under *Admin → Settings → Authentication →
    API keys* and puts it in a group that can run **native SQL on database 4** and sees
-   `exotel_legs_details.exo_phone` **unmasked** (otherwise the dashboard shows masked numbers; the
-   workflow warns if so).
+   `exotel_legs_details.exo_phone` and `ai_call_details.caller_no` **unmasked** (otherwise the dashboard
+   shows short codes instead of numbers; see *Hidden numbers* above).
 
    ```bash
    gh secret set METABASE_API_KEY -R pawankumar-bnb/call-connectivity
@@ -107,7 +132,35 @@ shell history.
    gh secret set GCHAT_WEBHOOK_URL -R pawankumar-bnb/call-connectivity
    ```
 
-4. **Run it** (or wait up to 5 minutes for the schedule):
+4. **E-mail alerts.** The monitor sends mail through your mailbox's SMTP server. For Gmail / Google
+   Workspace: turn on 2-Step Verification, then create an *app password* at
+   https://myaccount.google.com/apppasswords (16 characters). Then set:
+
+   ```bash
+   gh secret set SMTP_USER -R pawankumar-bnb/call-connectivity
+   ```
+
+   (your full e-mail address; mail is sent from it, and to it unless you set `ALERT_EMAIL_TO`)
+
+   ```bash
+   gh secret set SMTP_PASS -R pawankumar-bnb/call-connectivity
+   ```
+
+   (the app password). Optional: `ALERT_EMAIL_TO` (secret) for other or more recipients, comma-separated;
+   repository variables `SMTP_HOST` / `SMTP_PORT` for a non-Gmail provider (default `smtp.gmail.com`, 465);
+   `EMAIL_ON` to also e-mail on `DOWN,CONNECTIVITY` (default `SPAM_RISK`).
+
+5. **Hourly trigger on a Mac.** GitHub's own schedule often skips runs, so a Mac that is usually on starts
+   the check every hour on the hour (a missed run happens when the Mac wakes). It needs the GitHub CLI
+   signed in (`gh auth login`); no keys or data are stored on the Mac.
+
+   ```bash
+   bash mac/install.sh
+   ```
+
+   Log: `~/Library/Logs/call-connectivity-monitor.log`. Remove it with `bash mac/uninstall.sh`.
+
+6. **Run it now:**
 
    ```bash
    gh workflow run monitor -R pawankumar-bnb/call-connectivity
@@ -131,8 +184,11 @@ allow-list GitHub's runner ranges or run the job on a company machine as a
   ([Exotel support](https://support.exotel.com/support/solutions/articles/3000112050-my-exophone-s-on-truecaller-is-spammed-or-saved-under-a-different-business-)).
   The dashboard watches the effect a label has (customers stop answering). Confirm by calling a phone
   that has Truecaller.
-- **“Live” means every 5–15 minutes.** GitHub runs scheduled jobs every 5 minutes at best and delays them
-  when busy; the page says how old its data is and warns after 15 minutes.
+- **“Live” means hourly.** The Mac trigger runs every hour while the Mac is awake; GitHub's schedule
+  (every 5–30 minutes on paper) fills in only sometimes. The page says how old its data is and warns after
+  90 minutes.
+- **The fleet charts and fleet-wide banners cover the IS team's Exotel numbers.** AI numbers are judged
+  per number only.
 - **Scheduled runs stop after 60 days without a commit** in a public repository. The workflow adds an
   empty commit after 50 quiet days to prevent that.
 
@@ -150,7 +206,7 @@ network within seconds).
 
 ## Development
 
-Node 20+ and no dependencies.
+Node 20+ and no dependencies (the SMTP client is in `poller/mail.mjs`).
 
 ```bash
 npm test
@@ -168,7 +224,9 @@ uses and run `npm run poll:dry` (no alerts are sent); it writes `_site/data/snap
 | `sql/number_health.sql` | Per-number status, reasons and metrics (the rules) |
 | `sql/fleet_timeline.sql` | 15-minute fleet totals, today and the same day last week |
 | `poller/poll.mjs` | One monitoring cycle (Metabase → alerts → encrypted snapshot) |
-| `poller/rules.mjs` | Alert throttling, fleet banners, message text (unit-tested in `poller/test/`) |
+| `poller/rules.mjs` | Team summary, alert throttling, fleet banners, message and e-mail text (unit-tested in `poller/test/`) |
+| `poller/mail.mjs` | Minimal SMTP sender for the alert e-mail |
+| `mac/` | Hourly launchd trigger for a Mac (`install.sh`, `uninstall.sh`) |
 | `web/` | The dashboard: plain HTML/CSS/JS, no build step |
 | `web/lib/crypto.js` | Snapshot encryption, shared by the poller and the browser |
 | `.github/workflows/monitor.yml` | Schedule, poll, deploy to Pages |

@@ -20,7 +20,7 @@ export function rowsToObjects(cols, rows) {
   return rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i]])));
 }
 
-const NUMERIC = /^(dials|answered|failed|fast_failed|busy|no_answer|canceled|short_answered|talk_seconds|answer_pct|fail_pct|busy_pct|z_|score|fail_streak|streak_callees|rang_streak|status_rank)/;
+const NUMERIC = /^(dials|rang|answered|failed|fast_failed|busy|no_answer|canceled|short_answered|talk_seconds|answer_pct|fail_pct|busy_pct|z_|score|fail_streak|streak_callees|status_rank)/;
 
 /** One number_health.sql row -> the shape the dashboard reads. Unknown columns are dropped. */
 export function shapeNumber(row) {
@@ -39,8 +39,16 @@ export function shapeNumber(row) {
     }
   }
   out.exo_phone = String(out.exo_phone ?? '');
+  out.team = out.team || 'IS';
   return out;
 }
+
+/** Teams in display order. IS = inside-sales agents dialling through Exotel; AI = the AI calling agents. */
+export const TEAMS = ['IS', 'AI'];
+export const TEAM_LABEL = { IS: 'IS team', AI: 'AI calling' };
+
+/** Metabase can hide a column's real value behind a 64-character hash for some API keys. */
+export const isMasked = (raw) => /^[0-9a-f]{32,}$/i.test(String(raw || ''));
 
 export function shapeTimeline(rows) {
   return rows.map((r) => {
@@ -67,27 +75,42 @@ function istMinuteOfDay(ms) {
 
 export const pct = (x) => (x === null || x === undefined || !Number.isFinite(x) ? '–' : `${Math.round(x * 100)}%`);
 
-export function summarize(numbers) {
+function tally(numbers) {
   const counts = Object.fromEntries(STATUS_ORDER.map((s) => [s, 0]));
-  let d = 0, a = 0, f = 0, nb = 0, anb = 0, fnb = 0;
+  let d = 0, rg = 0, a = 0, f = 0, nb = 0, anb = 0, fnb = 0;
   for (const n of numbers) {
     counts[n.status] = (counts[n.status] || 0) + 1;
     d += n.dials_today || 0;
+    rg += n.rang_today ?? n.dials_today ?? 0; // answer rate = answered / calls that rang
     a += n.answered_today || 0;
     f += n.failed_today || 0;
     const w = n.dials_normal_window || 0;
-    if (w && n.answer_pct_normal !== null) { nb += w; anb += w * n.answer_pct_normal; fnb += w * (n.fail_pct_normal || 0); }
+    if (w && n.answer_pct_normal !== null && n.answer_pct_normal !== undefined) { nb += w; anb += w * n.answer_pct_normal; fnb += w * (n.fail_pct_normal || 0); }
   }
   return {
     counts,
     total: numbers.length,
     active_today: numbers.filter((n) => (n.dials_today || 0) > 0).length,
     dials_today: d,
-    answer_pct_today: d ? (100 * a) / d : null,
+    answer_pct_today: rg ? (100 * a) / rg : null,
     fail_pct_today: d ? (100 * f) / d : null,
     answer_pct_normal: nb ? anb / nb : null,
     fail_pct_normal: nb ? fnb / nb : null,
+    // What each team has to act on: spam-risk numbers need resting or replacing; outages go to the provider.
+    refresh_now: counts.SPAM_RISK,
+    fix_with_provider: counts.DOWN + counts.CONNECTIVITY,
+    watch: counts.WATCH,
   };
+}
+
+/** Fleet totals plus the same figures per team. */
+export function summarize(numbers) {
+  const teams = {};
+  for (const t of [...new Set([...TEAMS, ...numbers.map((n) => n.team || 'IS')])]) {
+    const list = numbers.filter((n) => (n.team || 'IS') === t);
+    if (list.length) teams[t] = tally(list);
+  }
+  return { ...tally(numbers), teams };
 }
 
 /**
@@ -115,7 +138,7 @@ export function diffStatuses(prevNumbers, numbers, alertState = {}, nowIso = new
     const from = p ? p.status : null;
 
     if (from !== n.status && (p || PROBLEM.has(n.status))) { // a fine number seen for the first time: nothing to say
-      const ev = { at: nowIso, num, from, to: n.status, reasons: n.reasons || '' };
+      const ev = { at: nowIso, num, team: n.team, from, to: n.status, reasons: n.reasons || '' };
       events.push(ev);
       if (PROBLEM.has(n.status)) {
         const key = `${num}|${n.status}`;
@@ -135,7 +158,7 @@ export function diffStatuses(prevNumbers, numbers, alertState = {}, nowIso = new
     if (!state[pendingKey]) state[pendingKey] = nowIso;
     if (now - time(pendingKey) >= RECOVERY_CONFIRM_MS) {
       const was = open.sort((a, b) => time(`${num}|${b}`) - time(`${num}|${a}`))[0];
-      alerts.push({ kind: 'recovered', at: nowIso, num, from: was, to: n.status, reasons: n.reasons || '' });
+      alerts.push({ kind: 'recovered', at: nowIso, num, team: n.team, from: was, to: n.status, reasons: n.reasons || '' });
       for (const s of open) state[`recovered|${num}|${s}`] = nowIso;
       delete state[pendingKey];
     }
@@ -224,6 +247,9 @@ export function formatPhone(raw) {
   return String(raw || '');
 }
 
+/** The number as people should read it: formatted digits, or a short ID when Metabase hides it. */
+export const displayNumber = (raw) => (isMasked(raw) ? `#${String(raw).slice(0, 6).toLowerCase()}` : formatPhone(raw));
+
 const LABEL = { DOWN: 'DOWN', CONNECTIVITY: 'Connectivity issue', SPAM_RISK: 'Spam risk', WATCH: 'Watch', HEALTHY: 'Healthy', LOW_VOLUME: 'Low volume', IDLE: 'Idle' };
 const ICON = { DOWN: '🔴', CONNECTIVITY: '🟠', SPAM_RISK: '🟣' };
 
@@ -234,11 +260,61 @@ export function formatMessage(alerts, banners, siteUrl) {
   for (const b of banners) lines.push(`${b.level === 'critical' ? '🚨' : '⚠️'} *${b.title}*\n${b.detail}`);
   const problems = alerts.filter((a) => a.kind === 'problem');
   const recovered = alerts.filter((a) => a.kind === 'recovered');
+  const tag = (a) => (a.team ? `[${a.team}] ` : '');
   for (const a of problems.slice(0, 15)) {
-    lines.push(`${ICON[a.to] || '•'} *${formatPhone(a.num)}* → ${LABEL[a.to]}${a.reasons ? ` — ${a.reasons}` : ''}`);
+    lines.push(`${ICON[a.to] || '•'} ${tag(a)}*${displayNumber(a.num)}* → ${LABEL[a.to]}${a.reasons ? ` — ${a.reasons}` : ''}`);
   }
   if (problems.length > 15) lines.push(`…and ${problems.length - 15} more`);
-  if (recovered.length) lines.push(`✅ Recovered: ${recovered.map((a) => `${formatPhone(a.num)} (was ${LABEL[a.from]})`).join(', ')}`);
+  if (recovered.length) lines.push(`✅ Recovered: ${recovered.map((a) => `${tag(a)}${displayNumber(a.num)} (was ${LABEL[a.from]})`).join(', ')}`);
   if (siteUrl) lines.push(`Dashboard: ${siteUrl}`);
   return lines.join('\n');
+}
+
+const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/**
+ * The alert e-mail: sent when at least one number newly enters one of `statuses` this cycle (the same
+ * once-a-day-per-number throttle as chat alerts). Lists the new ones, then what each team has to refresh.
+ * Returns { subject, text, html } or null.
+ */
+export function formatEmail(alerts, summary, siteUrl, statuses = ['SPAM_RISK']) {
+  const fresh = alerts.filter((a) => a.kind === 'problem' && statuses.includes(a.to));
+  if (!fresh.length) return null;
+  const byTeam = (t) => fresh.filter((a) => (a.team || 'IS') === t).length;
+  const teamsHit = TEAMS.filter(byTeam).map((t) => `${byTeam(t)} ${t}`).join(', ');
+  const word = fresh.length === 1 ? 'number' : 'numbers';
+  const what = statuses.length === 1 ? LABEL[statuses[0]].toLowerCase() : 'a problem status';
+  const subject = `${fresh.length} caller ${word} moved to ${what} (${teamsHit})`;
+
+  const teams = summary?.teams || {};
+  const teamRows = Object.entries(teams).map(([t, s]) => ({
+    team: TEAM_LABEL[t] || t, total: s.total, refresh: s.refresh_now, provider: s.fix_with_provider, watch: s.watch,
+  }));
+
+  const text = [
+    `${fresh.length} caller ${word} moved to ${what}:`,
+    ...fresh.map((a) => `  • [${a.team || 'IS'}] ${displayNumber(a.num)} — ${LABEL[a.to]}${a.reasons ? `: ${a.reasons}` : ''}`),
+    '',
+    'Numbers to act on now, by team:',
+    ...teamRows.map((r) => `  • ${r.team}: ${r.refresh} to refresh (spam risk), ${r.provider} to raise with the provider, ${r.watch} on watch — of ${r.total} numbers`),
+    '',
+    siteUrl ? `Dashboard: ${siteUrl}` : '',
+  ].join('\n').trim();
+
+  const td = 'padding:6px 10px;border-bottom:1px solid #e3e6eb;text-align:left;vertical-align:top';
+  const th = `${td};color:#5b616b;font-weight:600;font-size:12px`;
+  const html = `<!doctype html><html><body style="font-family:-apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#191b1f;font-size:14px;line-height:1.45">
+<p style="margin:0 0 12px"><b>${fresh.length} caller ${word} moved to ${escHtml(what)}.</b>${statuses.every((st) => st === 'SPAM_RISK') ? ` Customers are answering ${fresh.length === 1 ? 'it' : 'them'} far less than before, the pattern a spam label produces.` : ''}</p>
+<table style="border-collapse:collapse;margin:0 0 18px"><tr><th style="${th}">Team</th><th style="${th}">Number</th><th style="${th}">Why</th></tr>
+${fresh.map((a) => `<tr><td style="${td}">${escHtml(a.team || 'IS')}</td><td style="${td};font-family:Menlo,monospace;white-space:nowrap">${escHtml(displayNumber(a.num))}</td><td style="${td}">${escHtml(a.reasons || LABEL[a.to])}</td></tr>`).join('\n')}
+</table>
+${teamRows.length ? `<p style="margin:0 0 6px"><b>Numbers to act on now, by team</b></p>
+<table style="border-collapse:collapse;margin:0 0 18px"><tr><th style="${th}">Team</th><th style="${th}">Refresh now<br>(spam risk)</th><th style="${th}">Raise with provider<br>(down / connectivity)</th><th style="${th}">Watch</th><th style="${th}">Numbers</th></tr>
+${teamRows.map((r) => `<tr><td style="${td}">${escHtml(r.team)}</td><td style="${td};font-weight:600;color:#6a4ce2">${r.refresh}</td><td style="${td}">${r.provider}</td><td style="${td}">${r.watch}</td><td style="${td}">${r.total}</td></tr>`).join('\n')}
+</table>` : ''}
+<p style="margin:0 0 6px">To confirm a label: call a phone that has Truecaller from the number and look at the caller-ID screen. If it shows spam, rest the number for 2–4 weeks or ask the provider to replace it.</p>
+${siteUrl ? `<p style="margin:12px 0 0"><a href="${escHtml(siteUrl)}" style="color:#1757ac">Open the dashboard</a></p>` : ''}
+<p style="margin:16px 0 0;color:#868c96;font-size:12px">Sent by the caller-number monitor. You get one e-mail per number per day at most.</p>
+</body></html>`;
+  return { subject, text, html };
 }

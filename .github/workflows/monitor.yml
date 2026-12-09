@@ -1,4 +1,5 @@
-# Every few minutes: query Metabase, send alerts, publish the encrypted snapshot + dashboard to GitHub Pages.
+# Query Metabase, send alerts (chat + e-mail), publish the encrypted snapshot + dashboard to GitHub Pages.
+# Triggered hourly by a Mac (mac/install.sh runs `gh workflow run`), plus GitHub's own schedule as a backup.
 # The repository is public, so this job prints counts only and never call data (see poller/poll.mjs).
 name: monitor
 
@@ -51,6 +52,12 @@ jobs:
           DASHBOARD_PASSPHRASE: ${{ secrets.DASHBOARD_PASSPHRASE }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GCHAT_WEBHOOK_URL: ${{ secrets.GCHAT_WEBHOOK_URL }}
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+          EMAIL_ON: ${{ vars.EMAIL_ON }}
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
           OUT_DIR: _site
         run: node poller/poll.mjs

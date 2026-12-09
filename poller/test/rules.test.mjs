@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   rowsToObjects, shapeNumber, summarize, diffStatuses, fleetBanners, bannerAlerts, formatMessage, formatPhone, istToMs,
+  formatEmail, displayNumber, isMasked,
 } from '../rules.mjs';
 import { demoSnapshot } from '../../web/lib/demo.js';
 
@@ -166,8 +167,73 @@ test('demo snapshot has the shape the dashboard expects', () => {
   assert.equal(s.numbers.length, 178);
   assert.equal(s.summary.counts.DOWN, 2);
   for (const x of s.numbers) {
-    assert.match(x.exo_phone, /^0800000\d{4}$/);
+    assert.match(x.exo_phone, /^080000[09]\d{4}$/);
+    assert.ok(['IS', 'AI'].includes(x.team));
     assert.equal(x.trend.length, 14);
+    assert.equal(x.trend[13].length, 4);
   }
+  assert.ok(s.numbers.some((x) => x.team === 'AI' && x.status === 'SPAM_RISK'));
   assert.ok(s.timeline.length > 10);
 });
+
+const HASH = 'a1b2c30000000000000000000000000000000000000000000000000000000000';
+
+test('hashed numbers from Metabase show as short IDs', () => {
+  assert.ok(isMasked(HASH));
+  assert.ok(!isMasked('08041234567'));
+  assert.equal(displayNumber(HASH), '#a1b2c3');
+  assert.equal(displayNumber('08041234567'), '080 4123 4567');
+  const msg = formatMessage([{ kind: 'problem', num: HASH, team: 'AI', to: 'SPAM_RISK', reasons: 'x' }], [], '');
+  assert.match(msg, /\[AI\] \*#a1b2c3\* → Spam risk/);
+});
+
+test('shapeNumber keeps the team (IS when missing) and the 4-part trend', () => {
+  const s = shapeNumber({ exo_phone: 'a', team: 'AI', source: 'Elevenlabs', rang_today: '12', rang_7d: '80', trend_14d: '10:3:2:8' });
+  assert.equal(s.team, 'AI');
+  assert.equal(s.source, 'Elevenlabs');
+  assert.equal(s.rang_today, 12);
+  assert.equal(s.rang_7d, 80);
+  assert.deepEqual(s.trend, [[10, 3, 2, 8]]);
+  assert.equal(shapeNumber({ exo_phone: 'b' }).team, 'IS');
+});
+
+test('summarize splits what each team has to refresh', () => {
+  const s = summarize([
+    n('1', 'SPAM_RISK', { team: 'IS' }), n('2', 'SPAM_RISK', { team: 'IS' }), n('3', 'DOWN', { team: 'IS' }),
+    n('4', 'WATCH', { team: 'IS' }), n('5', 'SPAM_RISK', { team: 'AI' }), n('6', 'CONNECTIVITY', { team: 'AI' }),
+    n('7', 'HEALTHY', { team: 'AI', dials_today: 20, rang_today: 10, answered_today: 4, failed_today: 6 }),
+  ]);
+  assert.equal(s.refresh_now, 3);
+  assert.equal(s.teams.IS.refresh_now, 2);
+  assert.equal(s.teams.IS.fix_with_provider, 1);
+  assert.equal(s.teams.IS.watch, 1);
+  assert.equal(s.teams.AI.refresh_now, 1);
+  assert.equal(s.teams.AI.fix_with_provider, 1);
+  assert.equal(s.teams.AI.total, 3);
+  assert.equal(s.teams.AI.answer_pct_today, 40, 'answered / calls that rang');
+  assert.equal(s.teams.AI.fail_pct_today, 30, 'failed / all calls');
+});
+
+test('formatEmail fires only for new spam-risk numbers and lists team totals', () => {
+  const summary = summarize([n('1', 'SPAM_RISK', { team: 'IS' }), n(HASH, 'SPAM_RISK', { team: 'AI' }), n('3', 'HEALTHY', { team: 'IS' })]);
+  assert.equal(formatEmail([], summary, 'https://x.test'), null);
+  assert.equal(formatEmail([{ kind: 'problem', num: '1', team: 'IS', to: 'DOWN', reasons: '' }], summary, 'https://x.test'), null);
+  assert.equal(formatEmail([{ kind: 'recovered', num: '1', team: 'IS', from: 'DOWN', to: 'SPAM_RISK' }], summary, ''), null);
+
+  const m = formatEmail([
+    { kind: 'problem', num: '08041234567', team: 'IS', to: 'SPAM_RISK', reasons: '3-day answer rate 12% (was 30%) <b>' },
+    { kind: 'problem', num: HASH, team: 'AI', to: 'SPAM_RISK', reasons: '7-day answer rate 9% vs rest of AI 20%' },
+  ], summary, 'https://x.test/dash');
+  assert.equal(m.subject, '2 caller numbers moved to spam risk (1 IS, 1 AI)');
+  assert.match(m.text, /\[IS\] 080 4123 4567 — Spam risk: 3-day answer rate 12%/);
+  assert.match(m.text, /\[AI\] #a1b2c3/);
+  assert.match(m.text, /IS team: 1 to refresh \(spam risk\), 0 to raise with the provider, 0 on watch — of 2 numbers/);
+  assert.match(m.text, /AI calling: 1 to refresh/);
+  assert.match(m.html, /&lt;b&gt;/, 'reasons are escaped');
+  assert.ok(!m.html.includes('<b>\''), 'no raw markup from data');
+  assert.match(m.html, /href="https:\/\/x\.test\/dash"/);
+
+  const down = formatEmail([{ kind: 'problem', num: '1', team: 'IS', to: 'DOWN', reasons: '' }], summary, '', ['SPAM_RISK', 'DOWN']);
+  assert.match(down.subject, /1 caller number moved to a problem status \(1 IS\)/);
+});
+

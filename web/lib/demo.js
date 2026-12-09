@@ -14,8 +14,9 @@ function istString(ms, withSeconds = true) {
   return withSeconds ? `${base}:${pad(d.getUTCSeconds())}` : base;
 }
 
-const PLAN = [
-  ['DOWN', 2], ['CONNECTIVITY', 3], ['SPAM_RISK', 4], ['WATCH', 9], ['HEALTHY', 72], ['LOW_VOLUME', 58], ['IDLE', 30],
+const PLANS = [
+  { team: 'IS', source: 'Exotel', prefix: '0800000', plan: [['DOWN', 2], ['CONNECTIVITY', 3], ['SPAM_RISK', 8], ['WATCH', 14], ['HEALTHY', 64], ['LOW_VOLUME', 52], ['IDLE', 26]] },
+  { team: 'AI', source: 'Elevenlabs', prefix: '0800009', plan: [['CONNECTIVITY', 1], ['SPAM_RISK', 2], ['WATCH', 1], ['HEALTHY', 3], ['LOW_VOLUME', 1], ['IDLE', 1]] },
 ];
 const RANK = { DOWN: 1, CONNECTIVITY: 2, SPAM_RISK: 3, WATCH: 4, HEALTHY: 5, LOW_VOLUME: 6, IDLE: 7 };
 
@@ -26,9 +27,9 @@ export function demoSnapshot(now = Date.now()) {
   const minuteOfDay = new Date(now + IST).getUTCHours() * 60 + new Date(now + IST).getUTCMinutes();
   const dayShare = Math.max(0.15, Math.min(1, (minuteOfDay - 570) / 600)); // share of the calling day elapsed
 
-  for (const [status, count] of PLAN) {
+  for (const { team, source, prefix, plan } of PLANS) for (const [status, count] of plan) {
     for (let i = 0; i < count; i++) {
-      const num = `0800000${String(serial++).padStart(4, '0')}`;
+      const num = `${prefix}${String(serial++).padStart(4, '0')}`;
       const normalAns = 0.3 + r() * 0.15;
       const normalFail = 0.18 + r() * 0.08;
       let ans = normalAns * (0.9 + r() * 0.2);
@@ -49,9 +50,9 @@ export function demoSnapshot(now = Date.now()) {
         reasons = `3-day answer rate ${Math.round(ans3 * 100)}% (was ${Math.round(normalAns * 100)}%) · ${rangStreak} calls rang unanswered in a row`;
       } else if (status === 'WATCH') {
         ans3 = normalAns * 0.74; ans7 = 0.23;
-        reasons = i % 2 ? `7-day answer rate ${Math.round(ans7 * 100)}% vs fleet 37%` : `3-day answer rate ${Math.round(ans3 * 100)}% (was ${Math.round(normalAns * 100)}%)`;
+        reasons = i % 2 ? `7-day answer rate ${Math.round(ans7 * 100)}% vs rest of ${team} 37%` : `3-day answer rate ${Math.round(ans3 * 100)}% (was ${Math.round(normalAns * 100)}%)`;
       }
-      const a = Math.round(d * ans), f = Math.min(d - a, Math.round(d * fail));
+      const f = Math.round(d * fail), a = Math.min(d - f, Math.round((d - f) * ans));
       const b = Math.round(d * 0.02);
       const trend = [];
       for (let k = 13; k >= 0; k--) {
@@ -59,17 +60,18 @@ export function demoSnapshot(now = Date.now()) {
         const decay = status === 'SPAM_RISK' ? Math.max(0.45, 1 - (13 - k) * 0.05) : 1;
         const day = k === 0 ? d : dd;
         const fr = status === 'DOWN' && k === 0 ? fail : normalFail * (0.85 + r() * 0.3);
-        trend.push(k === 0 ? null : [day, Math.round(day * normalAns * decay * (0.85 + r() * 0.3)), Math.round(day * fr)]);
+        const fl = Math.round(day * fr);
+        trend.push(k === 0 ? null : [day, Math.round((day - fl) * normalAns * decay * (0.85 + r() * 0.3)), fl, day - fl]);
       }
-      trend[13] = [d, a, f]; // today's bar matches today's figures
+      trend[13] = [d, a, f, d - f]; // today's bar matches today's figures
       const lastDial = status === 'IDLE' ? now - (2 + r() * 3) * 864e5 : now - r() * 25 * 60e3;
       numbers.push({
-        exo_phone: num, status, status_rank: RANK[status], reasons,
+        exo_phone: num, team, source, status, status_rank: RANK[status], reasons, rang_today: d - f, rang_3d: 120, rang_7d: 260,
         score: status === 'DOWN' ? 0 : d >= 15 ? Math.round(100 * Math.min(1, ans / normalAns) * Math.min(1, (1 - fail) / (1 - normalFail))) : null,
         dials_today: d, answered_today: a, failed_today: f, fast_failed_today: Math.round(f * 0.3), busy_today: b,
         no_answer_today: Math.max(0, d - a - f - b), canceled_today: Math.round(d * 0.5), short_answered_today: Math.round(a * 0.35),
         talk_seconds_today: a * 70, dials_hour: Math.round(d / 6), answered_hour: Math.round(a / 6), failed_hour: Math.round(f / 6),
-        answer_pct_today: d ? (100 * a) / d : null, answer_pct_normal: 100 * normalAns, answer_pct_fleet_today: 37.4,
+        answer_pct_today: d - f ? (100 * a) / (d - f) : null, answer_pct_normal: 100 * normalAns, answer_pct_fleet_today: 37.4,
         fail_pct_today: d ? (100 * f) / d : null, fail_pct_normal: 100 * normalFail, busy_pct_today: d ? (100 * b) / d : null,
         answer_pct_3d: 100 * ans3, answer_pct_days4_28: 100 * normalAns, answer_pct_7d: 100 * ans7, answer_pct_fleet_7d: 37.1,
         dials_3d: 150, dials_days4_28: 900, dials_7d: 320, dials_normal_window: 200, own_normal: true,
@@ -95,12 +97,13 @@ export function demoSnapshot(now = Date.now()) {
     });
   }
 
-  const counts = Object.fromEntries(PLAN.map(([s, c]) => [s, c]));
+  const counts = {};
+  for (const n of numbers) counts[n.status] = (counts[n.status] || 0) + 1;
   const sum = (k) => numbers.reduce((s, n) => s + (n[k] || 0), 0);
   const events = numbers.filter((n) => n.status_rank <= 3).map((n, i) => ({
-    at: new Date(now - (i + 1) * 17 * 60e3).toISOString(), num: n.exo_phone, from: 'HEALTHY', to: n.status, reasons: n.reasons,
+    at: new Date(now - (i + 1) * 17 * 60e3).toISOString(), num: n.exo_phone, team: n.team, from: 'HEALTHY', to: n.status, reasons: n.reasons,
   }));
-  events.push({ at: new Date(now - 3.2 * 3600e3).toISOString(), num: '08000000150', from: 'DOWN', to: 'HEALTHY', reasons: '' });
+  events.push({ at: new Date(now - 3.2 * 3600e3).toISOString(), num: '08000000150', team: 'IS', from: 'DOWN', to: 'HEALTHY', reasons: '' });
 
   return {
     demo: true,

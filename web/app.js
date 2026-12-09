@@ -1,5 +1,5 @@
 // Caller Number Health — dashboard. Plain ES modules, no build step, no dependencies.
-// Data: data/snapshot.json, written every few minutes by poller/poll.mjs and sealed with the team
+// Data: data/snapshot.json, written about hourly by poller/poll.mjs and sealed with the team
 // passphrase (lib/crypto.js). Nothing readable is ever published; the browser decrypts locally.
 
 import { deriveKey, exportKey, importKey, open } from './lib/crypto.js';
@@ -7,7 +7,7 @@ import { deriveKey, exportKey, importKey, open } from './lib/crypto.js';
 const SNAPSHOT_URL = 'data/snapshot.json';
 const KEY_STORE = 'cc.key.v1';
 const REFRESH_MS = 60_000;
-const STALE_MIN = 15;
+const STALE_MIN = 90; // the monitor runs hourly
 const PAGE = 60;
 const REPO = 'https://github.com/pawankumar-bnb/call-connectivity';
 
@@ -22,6 +22,9 @@ const STATUS = {
 };
 const ORDER = Object.keys(STATUS);
 const PROBLEMS = new Set(['DOWN', 'CONNECTIVITY', 'SPAM_RISK']);
+const TEAMS = { IS: { label: 'IS team', long: 'Inside-sales agents dialling through Exotel' }, AI: { label: 'AI calling', long: 'AI calling agents' } };
+const teamOf = (n) => n.team || 'IS';
+const teamLabel = (t) => TEAMS[t]?.label || t;
 
 const ICONS = {
   down: '<circle cx="8" cy="8" r="6.2"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/>',
@@ -42,7 +45,7 @@ const icon = (name, size = 14) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 const LOGO = `<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#1757ac"/><path d="M11.2 7.5c.6 0 1.1.4 1.3 1l1.1 3.4c.2.5 0 1.1-.4 1.4l-1.6 1.2a12 12 0 0 0 5 5l1.2-1.6c.3-.4.9-.6 1.4-.4l3.4 1.1c.6.2 1 .7 1 1.3v2.6c0 .8-.6 1.4-1.4 1.4A15.6 15.6 0 0 1 8.4 8.9c0-.8.6-1.4 1.4-1.4z" fill="#fff"/><circle cx="23" cy="9" r="3.2" fill="#0aac23" stroke="#1757ac" stroke-width="1.4"/></svg>`;
 
-const S = { snap: null, key: null, demo: false, lastAt: null, fetchError: null, filter: 'ALL', q: '', sort: null, limit: PAGE, open: null, timers: [] };
+const S = { snap: null, key: null, demo: false, lastAt: null, fetchError: null, team: 'ALL', filter: 'ALL', q: '', sort: null, limit: PAGE, open: null, timers: [] };
 
 const app = document.getElementById('app');
 const tip = document.getElementById('tip');
@@ -75,7 +78,10 @@ function ago(v) {
   const d = Math.round(h / 24);
   return d === 1 ? 'yesterday' : `${d} days ago`;
 }
+const isMasked = (raw) => /^[0-9a-f]{32,}$/i.test(String(raw || ''));
+const MASKED_HINT = 'Metabase hides the real number from this monitor. A Metabase admin can unmask it (see How it works).';
 function fmtPhone(raw) {
+  if (isMasked(raw)) return `#${String(raw).slice(0, 6).toLowerCase()}`;
   const s = String(raw || '').replace(/\D/g, '');
   if (s.length === 11 && s.startsWith('0')) return `${s.slice(0, 3)} ${s.slice(3, 7)} ${s.slice(7)}`;
   if (s.length === 12 && s.startsWith('91')) return `+91 ${s.slice(2, 7)} ${s.slice(7)}`;
@@ -200,7 +206,7 @@ function renderNotConnected() {
     <div class="gate-card">
       ${LOGO}
       <h1>Waiting for the first data</h1>
-      <p>The dashboard is live, but the monitor hasn't published a snapshot yet. A repository admin adds two secrets and data appears within about five minutes:</p>
+      <p>The dashboard is live, but the monitor hasn't published a snapshot yet. A repository admin adds two secrets and data appears after the next run:</p>
       <ol>
         <li><code>METABASE_API_KEY</code> — a Metabase API key that can run SQL on the calls database</li>
         <li><code>DASHBOARD_PASSPHRASE</code> — the team passphrase people will type here</li>
@@ -212,15 +218,37 @@ function renderNotConnected() {
 }
 
 /* ---------- main render ---------- */
+/* Numbers of the selected team, and the same status figures the poller computes, for that set. */
+const teamNums = () => (S.team === 'ALL' ? S.snap.numbers : S.snap.numbers.filter((n) => teamOf(n) === S.team));
+function tally(list) {
+  const counts = Object.fromEntries(ORDER.map((s) => [s, 0]));
+  let d = 0, rg = 0, a = 0, f = 0, nb = 0, anb = 0, fnb = 0;
+  for (const n of list) {
+    counts[n.status] = (counts[n.status] || 0) + 1;
+    d += n.dials_today || 0; rg += n.rang_today ?? n.dials_today ?? 0; a += n.answered_today || 0; f += n.failed_today || 0;
+    const w = n.dials_normal_window || 0;
+    if (w && n.answer_pct_normal !== null && n.answer_pct_normal !== undefined) { nb += w; anb += w * n.answer_pct_normal; fnb += w * (n.fail_pct_normal || 0); }
+  }
+  return {
+    counts, total: list.length, active_today: list.filter((n) => (n.dials_today || 0) > 0).length,
+    answer_pct_today: rg ? (100 * a) / rg : null, fail_pct_today: d ? (100 * f) / d : null,
+    answer_pct_normal: nb ? anb / nb : null, fail_pct_normal: nb ? fnb / nb : null,
+  };
+}
+const teamsPresent = () => [...new Set(S.snap.numbers.map(teamOf))].sort((a, b) => (a === 'IS' ? -1 : b === 'IS' ? 1 : a.localeCompare(b)));
+
 function filtered() {
   const q = S.q.trim().toLowerCase();
   const qDigits = q.replace(/\D/g, '');
-  let rows = S.snap.numbers.filter((n) => {
+  const qHash = q.replace(/^#/, '');
+  let rows = teamNums().filter((n) => {
     if (S.filter === 'PROBLEMS' && !PROBLEMS.has(n.status)) return false;
-    if (S.filter !== 'ALL' && S.filter !== 'PROBLEMS' && n.status !== S.filter) return false;
+    if (S.filter === 'OUTAGE' && n.status !== 'DOWN' && n.status !== 'CONNECTIVITY') return false;
+    if (!['ALL', 'PROBLEMS', 'OUTAGE'].includes(S.filter) && n.status !== S.filter) return false;
     if (!q) return true;
     if (qDigits && n.exo_phone.includes(qDigits)) return true;
-    return (n.reasons || '').toLowerCase().includes(q) || STATUS[n.status]?.label.toLowerCase().includes(q);
+    if (isMasked(n.exo_phone) && qHash.length >= 3 && n.exo_phone.toLowerCase().startsWith(qHash)) return true;
+    return (n.reasons || '').toLowerCase().includes(q) || STATUS[n.status]?.label.toLowerCase().includes(q) || teamOf(n).toLowerCase() === q;
   });
   const s = S.sort;
   if (s) {
@@ -239,10 +267,13 @@ function renderApp(isRefresh = false) {
   const snap = S.snap;
   const y = window.scrollY;
   const focusedSearch = document.activeElement?.id === 'q';
+  const teams = teamsPresent();
+  if (S.team !== 'ALL' && !teams.includes(S.team)) S.team = 'ALL';
+  const all = tally(snap.numbers);
   app.innerHTML = `
   <header class="topbar"><div class="topbar-in">
     <div class="brand">${LOGO}<div><h1>Caller number health</h1>
-      <div class="sub">Exotel caller IDs · ${int(snap.summary.total)} numbers · ${int(snap.summary.active_today)} dialled today</div></div></div>
+      <div class="sub">${teams.map(teamLabel).join(' + ')} · ${int(all.total)} numbers · ${int(all.active_today)} dialled today</div></div></div>
     <div class="top-actions">
       ${S.demo ? '<span class="demo-flag">Demo data</span>' : ''}
       <span class="fresh" id="fresh"></span>
@@ -251,15 +282,22 @@ function renderApp(isRefresh = false) {
   </div></header>
   <main class="wrap">
     <div class="banners" id="banners">${bannersHtml()}</div>
-    <section aria-label="Summary"><div class="kpis">${kpisHtml()}</div></section>
     <section>
-      <div class="section-head"><h2>All numbers together, today</h2><span class="note">15-minute buckets, IST</span>
+      <div class="section-head"><h2>Numbers to refresh, by team</h2><span class="note">Spam-risk numbers should be rested or replaced. Down and connectivity problems go to the provider.</span></div>
+      <div class="teams">${teams.map(teamCardHtml).join('')}</div>
+    </section>
+    <section aria-label="Summary">
+      <div class="section-head"><h2>Status</h2>${teams.length > 1 ? teamSwitchHtml(teams) : ''}</div>
+      <div class="kpis">${kpisHtml()}</div>
+    </section>
+    <section>
+      <div class="section-head"><h2>IS team calls together, today</h2><span class="note">Exotel numbers · 15-minute buckets, IST</span>
         <div class="legend" style="margin-left:auto"><span><i class="sw" style="border-color:var(--series-today)"></i>Today</span><span><i class="sw dash" style="border-color:var(--series-week)"></i>Same day last week</span></div>
       </div>
       <div class="charts" id="charts"></div>
     </section>
     <section>
-      <div class="section-head"><h2>Numbers</h2><span class="note">Worst first. Click a number for details and what to do.</span></div>
+      <div class="section-head" id="numbers"><h2>Numbers${S.team === 'ALL' ? '' : ` · ${esc(teamLabel(S.team))}`}</h2><span class="note">Worst first. Click a number for details and what to do.</span></div>
       <div class="card">
         <div class="toolbar">
           <div class="chips" role="group" aria-label="Filter by status">${chipsHtml()}</div>
@@ -269,13 +307,13 @@ function renderApp(isRefresh = false) {
       </div>
     </section>
     <section>
-      <div class="section-head"><h2>Recent changes</h2><span class="note">Status changes over the last 7 days, newest first</span></div>
+      <div class="section-head"><h2>Recent changes${S.team === 'ALL' ? '' : ` · ${esc(teamLabel(S.team))}`}</h2><span class="note">Status changes over the last 7 days, newest first</span></div>
       <div class="card">${eventsHtml()}</div>
     </section>
     <section>${howHtml()}</section>
     <footer>
-      <span>Source: Metabase · public.exotel_legs_details (customer leg)</span>
-      <span>Snapshot ${esc(istWhen(snap.generatedAt))} IST · refreshed every ~5 min by GitHub Actions</span>
+      <span>Source: Metabase · IS: exotel_legs_details (customer leg) · AI: ai_call_details</span>
+      <span>Snapshot ${esc(istWhen(snap.generatedAt))} IST · refreshed hourly by GitHub Actions</span>
       <a href="${REPO}" target="_blank" rel="noopener">How it works &amp; code</a>
     </footer>
   </main>
@@ -297,15 +335,44 @@ function bannersHtml() {
   }
   const mins = (Date.now() - Date.parse(snap.checkedAt || snap.generatedAt)) / 60e3;
   if (!S.demo && mins > STALE_MIN) {
-    out.push(banner('warning', 'alert', `This data is ${Math.round(mins)} minutes old`, 'GitHub runs the monitor every ~5 minutes but can delay scheduled runs when it is busy. If this lasts more than half an hour, check the Actions tab.'));
+    out.push(banner('warning', 'alert', `This data is ${Math.round(mins)} minutes old`, 'The monitor runs every hour, started from a Mac (when it is awake) and by GitHub\'s own schedule. If this lasts, check that the Mac is on and the repository\'s Actions tab.'));
   }
   for (const b of snap.banners || []) out.push(banner(b.level, b.level === 'critical' ? 'down' : 'alert', b.title, b.detail));
   return out.join('');
 }
 const banner = (level, ic, title, detail) => `<div class="banner ${level}" role="status">${icon(ic, 18)}<div><strong>${esc(title)}</strong><p>${esc(detail)}</p></div></div>`;
 
+function teamSwitchHtml(teams) {
+  const btn = (t, label, n) => `<button class="seg-btn" data-team="${t}" aria-pressed="${S.team === t}">${esc(label)} <b>${n}</b></button>`;
+  return `<div class="seg" role="group" aria-label="Team">${btn('ALL', 'All teams', S.snap.numbers.length)}${teams.map((t) => btn(t, teamLabel(t), S.snap.numbers.filter((n) => teamOf(n) === t).length)).join('')}</div>`;
+}
+
+function teamCardHtml(t) {
+  const list = S.snap.numbers.filter((n) => teamOf(n) === t);
+  const s = tally(list);
+  const c = s.counts;
+  const sources = [...new Set(list.map((n) => n.source).filter(Boolean))].join(' + ');
+  const refresh = c.SPAM_RISK, provider = c.DOWN + c.CONNECTIVITY;
+  const line = (st, n, label, sub) => {
+    const tone = st === 'OUTAGE' ? (c.DOWN ? 'DOWN' : 'CONNECTIVITY') : st;
+    return `<button class="team-line" data-team="${t}" data-filter="${st}" data-go="numbers" ${n ? '' : 'disabled'}>
+      <span class="badge" data-s="${tone}">${icon(STATUS[tone].icon, 13)}${n}</span><span>${label}</span><span class="faint">${sub}</span></button>`;
+  };
+  return `<div class="card team-card">
+    <div class="team-head"><h3>${esc(teamLabel(t))}</h3><span class="faint">${esc(sources || TEAMS[t]?.long || '')} · ${int(s.total)} numbers · ${int(s.active_today)} dialled today</span></div>
+    <button class="team-big ${refresh ? 'hot' : 'zero'}" data-s="SPAM_RISK" data-team="${t}" data-filter="SPAM_RISK" data-go="numbers" ${refresh ? '' : 'disabled'}>
+      <span class="kpi-value">${refresh}</span><span><b>${refresh === 1 ? 'number' : 'numbers'} to refresh now</b><br><span class="faint">spam risk: customers stopped answering</span></span></button>
+    <div class="team-lines">
+      ${line('OUTAGE', provider, 'Raise with the provider', 'down or connectivity')}
+      ${line('WATCH', c.WATCH, 'Watch', 'may need a refresh soon')}
+      ${line('HEALTHY', c.HEALTHY, 'Healthy', `+ ${c.LOW_VOLUME + c.IDLE} with too few calls today to judge`)}
+    </div>
+    <div class="team-foot">Answer rate today <b>${pct(s.answer_pct_today)}</b> <span class="faint">normal ${pct(s.answer_pct_normal)}</span> · failing <b>${pct(s.fail_pct_today)}</b> <span class="faint">normal ${pct(s.fail_pct_normal)}</span></div>
+  </div>`;
+}
+
 function kpisHtml() {
-  const s = S.snap.summary;
+  const s = tally(teamNums());
   const c = s.counts || {};
   const tile = (st, foot) => {
     const n = c[st] || 0;
@@ -334,11 +401,12 @@ function kpisHtml() {
 }
 
 function chipsHtml() {
-  const c = S.snap.summary.counts || {};
+  const list = teamNums();
+  const c = tally(list).counts;
   const problems = [...PROBLEMS].reduce((a, s) => a + (c[s] || 0), 0);
   const chip = (key, label, n) => `<button class="chip" data-filter="${key}" aria-pressed="${S.filter === key}">${label} <b>${n}</b></button>`;
   return [
-    chip('ALL', 'All', S.snap.numbers.length),
+    chip('ALL', 'All', list.length),
     chip('PROBLEMS', 'Needs action', problems),
     ...ORDER.map((st) => chip(st, STATUS[st].label, c[st] || 0)),
   ].join('');
@@ -366,22 +434,22 @@ function tableHtml() {
     return `<th scope="col" class="${cls || ''}" aria-sort="${ariaSort}"><button data-sort="${k}">${label}<span class="arrow">${on ? (S.sort.dir > 0 ? '▲' : '▼') : '↕'}</span></button></th>`;
   }).join('');
   const body = rows.slice(0, S.limit).map((n) => {
-    const enough = (n.dials_today || 0) >= 15;
-    const ansBad = enough && n.answer_pct_today !== null && n.answer_pct_normal && n.answer_pct_today < 0.7 * n.answer_pct_normal;
-    const failBad = enough && n.fail_pct_today !== null && n.fail_pct_today >= (n.fail_pct_normal || 0) + 10;
-    const d3Bad = n.answer_pct_3d !== null && n.answer_pct_days4_28 && n.answer_pct_3d < 0.78 * n.answer_pct_days4_28 && (n.dials_3d || 0) >= 30;
-    const d7Bad = n.answer_pct_7d !== null && n.answer_pct_fleet_7d && n.answer_pct_7d < 0.65 * n.answer_pct_fleet_7d && (n.dials_7d || 0) >= 100;
+    const enough = (n.rang_today ?? n.dials_today ?? 0) >= 12;
+    const ansBad = enough && n.answer_pct_today !== null && n.answer_pct_normal && n.answer_pct_today <= 0.7 * n.answer_pct_normal;
+    const failBad = (n.dials_today || 0) >= 15 && n.fail_pct_today !== null && n.fail_pct_today >= (n.fail_pct_normal || 0) + 10;
+    const d3Bad = n.answer_pct_3d !== null && n.answer_pct_days4_28 && n.answer_pct_3d <= 0.75 * n.answer_pct_days4_28 && (n.rang_3d ?? n.dials_3d ?? 0) >= 30;
+    const d7Bad = n.answer_pct_7d !== null && n.answer_pct_fleet_7d && n.answer_pct_7d <= 0.65 * n.answer_pct_fleet_7d && (n.rang_7d ?? n.dials_7d ?? 0) >= 50;
     const last = n.last_dial ? `last call ${isToday(n.last_dial) ? istTime(n.last_dial) : ago(n.last_dial)}` : '';
     const why = n.reasons ? esc(n.reasons) : `<span class="faint">${n.status === 'IDLE' ? 'No calls today' : n.status === 'LOW_VOLUME' ? 'Too few calls today to judge' : 'Nothing unusual'}</span>`;
     return `<tr data-num="${esc(n.exo_phone)}" tabindex="0" aria-label="${esc(fmtPhone(n.exo_phone))}, ${esc(STATUS[n.status]?.label)}">
-      <td class="c-number"><div class="cell-number">${esc(fmtPhone(n.exo_phone))}</div><div class="cell-sub">${esc(last)}</div></td>
+      <td class="c-number"><div class="cell-number"${isMasked(n.exo_phone) ? ` title="${esc(MASKED_HINT)}"` : ''}>${esc(fmtPhone(n.exo_phone))}${S.team === 'ALL' ? ` <span class="team-tag">${esc(teamOf(n))}</span>` : ''}</div><div class="cell-sub">${esc(last)}</div></td>
       <td class="c-status">${badge(n.status)}</td>
       <td class="c-why"><div class="why">${why}</div></td>
       <td class="num c-metric" data-label="Calls today">${int(n.dials_today)}</td>
       <td class="c-metric" data-label="Answered today">${vsCell(n.answer_pct_today, n.answer_pct_normal, 'normal', ansBad)}</td>
       <td class="c-metric" data-label="Failed today">${vsCell(n.fail_pct_today, n.fail_pct_normal, 'normal', failBad)}</td>
       <td class="c-metric" data-label="3 days">${vsCell(n.answer_pct_3d, n.answer_pct_days4_28, 'was', d3Bad)}</td>
-      <td class="c-metric" data-label="7 days">${vsCell(n.answer_pct_7d, n.answer_pct_fleet_7d, 'fleet', d7Bad)}</td>
+      <td class="c-metric" data-label="7 days">${vsCell(n.answer_pct_7d, n.answer_pct_fleet_7d, 'team', d7Bad)}</td>
       <td class="c-trend">${spark(n)}</td>
     </tr>`;
   }).join('');
@@ -395,13 +463,13 @@ function spark(n) {
   const t = n.trend || [];
   if (!t.length) return '';
   const W = 5, G = 3, H = 26;
-  const rates = t.map(([d, a]) => (d >= 5 ? a / d : null));
+  const rates = t.map(([d, a, , rg = d]) => (rg >= 5 ? a / rg : null));
   const max = Math.max(0.5, ...rates.filter((r) => r !== null));
   const bars = t.map(([d, a, f], i) => {
     const r = rates[i];
     const h = r === null ? 2 : Math.max(2, (r / max) * (H - 2));
     const fill = r === null ? 'var(--border-strong)' : i === t.length - 1 ? 'var(--spark-now)' : 'var(--spark)';
-    return `<rect x="${i * (W + G)}" y="${H - h}" width="${W}" height="${h}" rx="1.5" fill="${fill}" data-i="${i}" data-d="${d}" data-a="${a}" data-f="${f}"/>`;
+    return `<rect x="${i * (W + G)}" y="${H - h}" width="${W}" height="${h}" rx="1.5" fill="${fill}" data-i="${i}" data-d="${d}" data-a="${a}" data-f="${f}" data-r="${t[i][3] ?? d}"/>`;
   }).join('');
   return `<svg class="spark" width="${t.length * (W + G) - G}" height="${H}" viewBox="0 0 ${t.length * (W + G) - G} ${H}" role="img" aria-label="Daily answer rate, last 14 days">${bars}</svg>`;
 }
@@ -411,11 +479,12 @@ function dayLabel(i, len) {
 }
 
 function eventsHtml() {
-  const ev = (S.snap.events || []).slice(0, 120);
+  const teamBy = new Map(S.snap.numbers.map((n) => [n.exo_phone, teamOf(n)]));
+  const ev = (S.snap.events || []).filter((e) => S.team === 'ALL' || (e.team || teamBy.get(e.num) || 'IS') === S.team).slice(0, 120);
   if (!ev.length) return `<div class="empty">No status changes yet. Changes appear here as the monitor sees them.</div>`;
   return `<ul class="events">${ev.map((e) => `
     <li><span class="t">${esc(istWhen(e.at))}</span>
-      <button class="btn-ghost cell-number" data-open="${esc(e.num)}" style="border:0;background:none;padding:0;text-align:left">${esc(fmtPhone(e.num))}</button>
+      <button class="btn-ghost cell-number" data-open="${esc(e.num)}" style="border:0;background:none;padding:0;text-align:left">${esc(fmtPhone(e.num))}${S.team === 'ALL' ? ` <span class="team-tag">${esc(e.team || teamBy.get(e.num) || 'IS')}</span>` : ''}</button>
       <span>${e.from ? badge(e.from) : '<span class="faint">new</span>'}<span class="arrow">→</span>${badge(e.to)}</span>
       <span class="r" title="${esc(e.reasons)}">${esc(e.reasons)}</span></li>`).join('')}</ul>`;
 }
@@ -423,11 +492,12 @@ function eventsHtml() {
 function howHtml() {
   const def = (st, text) => `<div>${badge(st)}</div><div>${text}</div>`;
   return `<details class="card how"><summary>How each status is decided</summary><div class="how-body">
-    <p>Every number is judged on the <b>customer leg</b> of its calls (the leg where the customer sees our ExoPhone), from Exotel's call records in Metabase. Calls our agent cancelled before the customer answered are left out. Each rate is compared with <b>that number's own normal</b> for the same hours over the previous 7 days, and is only flagged when the gap is too big to be chance.</p>
+    <p><b>IS team</b> numbers are judged on the <b>customer leg</b> of their Exotel calls (the leg where the customer sees our ExoPhone). <b>AI calling</b> numbers are judged on the AI agents' outbound calls (ai_call_details), with the provider's result codes mapped to the same outcomes. Calls cancelled before the customer answered are left out.</p>
+    <p>Two rates, kept apart: the <b>failure rate</b> (calls the network could not deliver, out of all calls) for connectivity, and the <b>answer rate</b> (answered, out of calls that actually rang) for spam. Each is compared with <b>that number's own normal</b> and with <b>the rest of its team</b>, and only flagged when the gap is too big to be chance.</p>
     <div class="status-defs">
       ${def('DOWN', '8 or more failed calls in a row to at least 5 different customers in the last 30 minutes, or 80% of the last hour\'s calls failed. The number is not getting through. Move agents off it now.')}
-      ${def('CONNECTIVITY', 'Failures today at least double the number\'s normal, or many calls rejected by the network instantly (under 5 seconds). Typical of a carrier routing problem, or an operator restricting the number.')}
-      ${def('SPAM_RISK', 'Customers answer this number far less than before: answer rate over the last 3 days at 60% or less of days 4–28, today at half its normal, a 7-day rate at half the fleet\'s, 20 calls in a row that rang with no answer, or a jump in rejected (busy) calls. This is the pattern a spam label on Truecaller or the phone\'s own spam filter produces.')}
+      ${def('CONNECTIVITY', 'Failures today at least double the number\'s normal, many calls rejected by the network instantly (under 5 seconds), or half its calls failing all week while the rest of the team is fine. Typical of a carrier routing problem, a provisioning error, or an operator restricting the number.')}
+      ${def('SPAM_RISK', 'Customers answer this number clearly less than before: last 3 days or last 7 days at 75% or less of its earlier rate, today at 60% or less of its normal, a 7-day rate at 65% or less of the rest of its team, 15 calls in a row that rang with no answer, or a jump in rejected (busy) calls. This is the pattern a spam label on Truecaller or the phone\'s own spam filter produces. These numbers are the ones to refresh.')}
       ${def('WATCH', 'A milder version of any of the above. Nothing to do yet; it turns red if it gets worse.')}
       ${def('HEALTHY', 'Enough calls today and nothing unusual.')}
       ${def('LOW_VOLUME', 'Fewer than 15 calls today: too few to judge today\'s rates (3- and 7-day checks still apply).')}
@@ -436,7 +506,9 @@ function howHtml() {
     <h4>What this cannot see</h4>
     <p>No public service tells a business whether its own numbers are labelled spam. This dashboard infers it from customer behaviour, which is what a label changes. To confirm, call a phone that has Truecaller from the number and look at the caller-ID screen.</p>
     <h4>All numbers failing at once?</h4>
-    <p>That shows as a red banner at the top. It points to Exotel or a carrier rather than individual numbers, so raise it with Exotel straight away.</p>
+    <p>That shows as a red banner at the top (IS team numbers). It points to Exotel or a carrier rather than individual numbers, so raise it with Exotel straight away.</p>
+    <h4>Numbers shown as #a1b2c3</h4>
+    <p>Metabase hides the real caller number from the monitor's API key and returns a code instead; the dashboard shows its first six characters. A Metabase admin can unmask <code>exotel_legs_details.exo_phone</code> and <code>ai_call_details.caller_no</code> for the key's group, and real numbers appear on the next run. They stay inside the encrypted snapshot.</p>
   </div></details>`;
 }
 
@@ -596,8 +668,8 @@ function openDrawer(num, { restoreFocus = true } = {}) {
     <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="dr-title">
       <div class="drawer-head">
         <div style="flex:1;min-width:0">
-          <h2 id="dr-title">${esc(fmtPhone(n.exo_phone))}</h2>
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${badge(n.status)}
+          <h2 id="dr-title"${isMasked(n.exo_phone) ? ` title="${esc(MASKED_HINT)}"` : ''}>${esc(fmtPhone(n.exo_phone))}</h2>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${badge(n.status)}<span class="team-tag">${esc(teamLabel(teamOf(n)))}${n.source ? ` · ${esc(n.source)}` : ''}</span>
             <span class="muted" style="font-size:12.5px">Last call ${esc(istWhen(n.last_dial))} · last answered ${esc(istWhen(n.last_answer))}</span></div>
         </div>
         <button class="btn btn-sm" id="copy">${icon('copy')} Copy summary</button>
@@ -618,20 +690,21 @@ function openDrawer(num, { restoreFocus = true } = {}) {
         </div></div>
         <div><h3>Longer view</h3><div class="stat-grid">
           ${stat('Answered, last 3 days', pct(n.answer_pct_3d), `days 4–28: ${pct(n.answer_pct_days4_28)}`)}
-          ${stat('Answered, last 7 days', pct(n.answer_pct_7d), `fleet ${pct(n.answer_pct_fleet_7d)}`)}
+          ${stat('Answered, last 7 days', pct(n.answer_pct_7d), n.answer_pct_days8_28 !== null && n.answer_pct_days8_28 !== undefined ? `days 8–28: ${pct(n.answer_pct_days8_28)} · team ${pct(n.answer_pct_fleet_7d)}` : `rest of team ${pct(n.answer_pct_fleet_7d)}`)}
+          ${n.fail_pct_7d !== null && n.fail_pct_7d !== undefined ? stat('Failed, last 7 days', pct(n.fail_pct_7d), `rest of team ${pct(n.fail_pct_fleet_7d)}`) : ''}
           ${stat('Failed in a row', int(n.fail_streak), `${int(n.streak_callees)} customers`)}
           ${stat('Rang unanswered in a row', int(n.rang_streak))}
         </div></div>
         <div><h3>Answer rate by day</h3><div id="dr-ans"></div></div>
         <div><h3>Failure rate by day</h3><div id="dr-fail"></div></div>
         <dl class="kv">
-          <dt>"Normal" means</dt><dd>${n.own_normal ? 'this number, same hours, previous 7 days' : 'the whole fleet (this number has too little history)'}</dd>
-          <dt>Calls in windows</dt><dd>${int(n.dials_3d)} last 3 days · ${int(n.dials_days4_28)} days 4–28 · ${int(n.dials_7d)} last 7 days</dd>
-          ${n.z_today !== null || n.z_3d !== null ? `<dt>Significance (z)</dt><dd>today ${n.z_today ?? '–'} · failures ${n.z_fail ?? '–'} · 3-day ${n.z_3d ?? '–'} · vs fleet ${n.z_fleet ?? '–'}</dd>` : ''}
+          <dt>"Normal" means</dt><dd>${n.own_normal ? 'this number, same hours, previous 7 days' : `the ${esc(teamLabel(teamOf(n)))} as a whole (this number has too little history)`}</dd>
+          <dt>Calls in windows</dt><dd>${int(n.dials_3d)} last 3 days · ${int(n.dials_7d)} last 7 days${n.rang_7d !== undefined ? ` (${int(n.rang_7d)} rang)` : ''}</dd>
+          ${n.z_today !== null || n.z_3d !== null ? `<dt>Significance (z)</dt><dd>today ${n.z_today ?? '–'} · failures ${n.z_fail ?? '–'} · 3-day ${n.z_3d ?? '–'}${n.z_7d !== undefined ? ` · 7-day ${n.z_7d ?? '–'}` : ''} · vs team ${n.z_fleet ?? '–'}</dd>` : ''}
         </dl>
       </div>
     </aside>`;
-  dayBars($('#dr-ans'), n.trend || [], (d, a) => (d >= 5 ? a / d : null), 'var(--series-today)', 'answered');
+  dayBars($('#dr-ans'), n.trend || [], (d, a, f, rg = d) => (rg >= 5 ? a / rg : null), 'var(--series-today)', 'answered');
   dayBars($('#dr-fail'), n.trend || [], (d, a, f) => (d >= 5 ? f / d : null), 'var(--series-fail)', 'failed');
 
   const close = () => { S.open = null; root.innerHTML = ''; hideTip(); document.removeEventListener('keydown', onKey); opener?.focus?.(); };
@@ -640,7 +713,7 @@ function openDrawer(num, { restoreFocus = true } = {}) {
   root.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', close));
   $('#copy', root).addEventListener('click', async (e) => {
     const text = [
-      `Caller number ${fmtPhone(n.exo_phone)}: ${STATUS[n.status].label}`,
+      `Caller number ${fmtPhone(n.exo_phone)} (${teamLabel(teamOf(n))}): ${STATUS[n.status].label}`,
       reasons.length ? `Why: ${reasons.join('; ')}` : null,
       `Today: ${n.dials_today} calls, ${pct(n.answer_pct_today)} answered (normal ${pct(n.answer_pct_normal)}), ${pct(n.fail_pct_today)} failed (normal ${pct(n.fail_pct_normal)}), ${n.fast_failed_today} rejected within 5 s`,
       `Last call ${istWhen(n.last_dial)} IST, last answered ${istWhen(n.last_answer)} IST`,
@@ -654,7 +727,7 @@ function openDrawer(num, { restoreFocus = true } = {}) {
 function dayBars(host, trend, rateOf, color, word) {
   if (!trend.length) { host.innerHTML = '<p class="muted">No history.</p>'; return; }
   const W = Math.max(280, host.clientWidth || 480), H = 112, m = { l: 34, r: 4, t: 8, b: 22 };
-  const rates = trend.map(([d, a, f]) => rateOf(d, a, f));
+  const rates = trend.map(([d, a, f, rg]) => rateOf(d, a, f, rg ?? d));
   const max = Math.min(1, Math.max(0.2, Math.ceil(Math.max(0, ...rates.filter((r) => r !== null)) * 10) / 10));
   const bw = (W - m.l - m.r) / trend.length;
   const Y = (v) => m.t + (1 - v / max) * (H - m.t - m.b);
@@ -672,8 +745,8 @@ function dayBars(host, trend, rateOf, color, word) {
   host.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily ${word} rate, last 14 days"><g class="axis">${grid}</g>${bars}</svg>`;
   host.querySelectorAll('rect[data-i]').forEach((el) => {
     const i = Number(el.dataset.i);
-    const [d, a, f] = trend[i];
-    const show = (ev) => showTip(`<b>${dayLabel(i, trend.length)}</b><div>${int(d)} calls · ${d ? Math.round((100 * a) / d) : 0}% answered · ${d ? Math.round((100 * f) / d) : 0}% failed</div>`, ev.clientX, ev.clientY);
+    const [d, a, f, rg = d] = trend[i];
+    const show = (ev) => showTip(`<b>${dayLabel(i, trend.length)}</b><div>${int(d)} calls · ${rg ? Math.round((100 * a) / rg) : 0}% of rang answered · ${d ? Math.round((100 * f) / d) : 0}% failed</div>`, ev.clientX, ev.clientY);
     el.addEventListener('pointermove', show);
     el.addEventListener('pointerdown', show);
     el.addEventListener('pointerleave', hideTip);
@@ -695,11 +768,13 @@ function hideTip() { tip.hidden = true; }
 
 /* ---------- events ---------- */
 function bind() {
-  app.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('click', () => {
+  app.querySelectorAll('[data-filter], [data-team]').forEach((el) => el.addEventListener('click', () => {
     const f = el.dataset.filter;
-    S.filter = S.filter === f && el.classList.contains('kpi') ? 'ALL' : f;
+    if (el.dataset.team) S.team = el.dataset.team;
+    if (f) S.filter = S.filter === f && el.classList.contains('kpi') ? 'ALL' : f;
     S.limit = PAGE;
     renderApp(true);
+    if (el.dataset.go) document.getElementById(el.dataset.go)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }));
   const q = $('#q');
   let qt;
@@ -731,8 +806,8 @@ function bindTable() {
   table.querySelectorAll('svg.spark rect').forEach((el) => {
     const len = el.parentNode.childElementCount;
     const show = (ev) => {
-      const d = Number(el.dataset.d), a = Number(el.dataset.a), f = Number(el.dataset.f);
-      showTip(`<b>${dayLabel(Number(el.dataset.i), len)}</b><div>${int(d)} calls · ${d ? Math.round((100 * a) / d) : 0}% answered · ${d ? Math.round((100 * f) / d) : 0}% failed</div>`, ev.clientX, ev.clientY);
+      const d = Number(el.dataset.d), a = Number(el.dataset.a), f = Number(el.dataset.f), rg = Number(el.dataset.r);
+      showTip(`<b>${dayLabel(Number(el.dataset.i), len)}</b><div>${int(d)} calls · ${rg ? Math.round((100 * a) / rg) : 0}% of rang answered · ${d ? Math.round((100 * f) / d) : 0}% failed</div>`, ev.clientX, ev.clientY);
     };
     el.addEventListener('pointermove', show);
     el.addEventListener('pointerleave', hideTip);

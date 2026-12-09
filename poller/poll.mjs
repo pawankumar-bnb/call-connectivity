@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// One monitoring cycle, run by .github/workflows/monitor.yml every few minutes:
+// One monitoring cycle, run by .github/workflows/monitor.yml (hourly from a Mac, plus GitHub's schedule):
 //   1. run sql/number_health.sql and sql/fleet_timeline.sql on Metabase (API key auth)
 //   2. read the snapshot currently live on the site, to see what changed since the last cycle
-//   3. send Slack / Google Chat alerts for numbers that went bad (or recovered) and fleet-wide problems
+//   3. send Slack / Google Chat alerts for numbers that went bad (or recovered) and fleet-wide problems,
+//      and an e-mail when numbers newly turn spam risk
 //   4. write the new snapshot, encrypted, to <OUT_DIR>/data/snapshot.json for the Pages deploy
 //
-// The repository and the site are public, so this script never prints numbers or call data:
-// logs carry counts only, and the snapshot is sealed with the team passphrase (web/lib/crypto.js).
+// The repository and the site are public, so this script never prints numbers, call data or e-mail
+// addresses: logs carry counts only, and the snapshot is sealed with the team passphrase (web/lib/crypto.js).
 
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -14,8 +15,9 @@ import { fileURLToPath } from 'node:url';
 import { deriveKey, seal, open } from '../web/lib/crypto.js';
 import {
   rowsToObjects, shapeNumber, shapeTimeline, summarize, diffStatuses, fleetBanners, bannerAlerts,
-  formatMessage, istToMs, STATUS_ORDER,
+  formatMessage, formatEmail, istToMs, isMasked, STATUS_ORDER, TEAMS,
 } from './rules.mjs';
+import { sendMail } from './mail.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const env = (k, fallback) => (process.env[k] && process.env[k].trim()) || fallback;
@@ -29,6 +31,14 @@ const cfg = {
   outDir: env('OUT_DIR', join(ROOT, '_site')),
   slack: env('SLACK_WEBHOOK_URL'),
   gchat: env('GCHAT_WEBHOOK_URL'),
+  smtp: {
+    host: env('SMTP_HOST', 'smtp.gmail.com'),
+    port: Number(env('SMTP_PORT', '465')),
+    user: env('SMTP_USER'),
+    pass: env('SMTP_PASS'),
+    to: env('ALERT_EMAIL_TO') || env('SMTP_USER'), // comma-separated; defaults to the sending account
+  },
+  emailOn: env('EMAIL_ON', 'SPAM_RISK').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
   dryRun: process.argv.includes('--dry-run'), // no alerts sent
 };
 
@@ -92,6 +102,18 @@ async function notify(text) {
   }
 }
 
+async function email(message) {
+  if (!message) return;
+  if (!cfg.smtp.user || !cfg.smtp.pass) { log('e-mail ready but SMTP_USER / SMTP_PASS are not set'); return; }
+  if (cfg.dryRun) { log('dry run: e-mail not sent'); return; }
+  try {
+    const r = await sendMail({ ...cfg.smtp, ...message });
+    log(`e-mail sent to ${r.recipients} recipient${r.recipients === 1 ? '' : 's'}`);
+  } catch (e) {
+    annotate('warning', `e-mail not sent: ${e.message}`);
+  }
+}
+
 async function write(key, snapshot) {
   const envelope = await seal(key, snapshot, snapshot.checkedAt);
   await mkdir(join(cfg.outDir, 'data'), { recursive: true });
@@ -142,9 +164,9 @@ async function main() {
   const numbers = healthRows.map(shapeNumber);
   const timeline = shapeTimeline(timelineRows);
 
-  const masked = numbers.filter((n) => !/\d{6,}/.test(n.exo_phone)).length;
-  if (numbers.length && masked > numbers.length / 2) {
-    annotate('warning', `${masked} of ${numbers.length} caller numbers came back masked from Metabase. Give the API key's group unmasked access to exotel_legs_details.exo_phone.`);
+  const masked = numbers.filter((n) => isMasked(n.exo_phone)).length;
+  if (masked) {
+    annotate('notice', `${masked} of ${numbers.length} caller numbers came back hashed from Metabase, so the dashboard shows short IDs. For real numbers, a Metabase admin must unmask exotel_legs_details.exo_phone and ai_call_details.caller_no for the API key's group.`);
   }
 
   const lastDialMs = Math.max(...numbers.map((n) => istToMs(n.last_dial)).filter(Number.isFinite));
@@ -164,7 +186,7 @@ async function main() {
     generatedAt: nowIso,
     checkedAt: nowIso,
     dataAsOf: Number.isFinite(lastDialMs) ? new Date(lastDialMs).toISOString() : null,
-    source: { metabase: cfg.metabaseUrl, database: cfg.dbId, table: 'public.exotel_legs_details' },
+    source: { metabase: cfg.metabaseUrl, database: cfg.dbId, tables: { IS: 'public.exotel_legs_details', AI: 'public.ai_call_details' } },
     summary: summarize(numbers),
     banners,
     numbers,
@@ -174,11 +196,16 @@ async function main() {
   };
 
   await notify(formatMessage(diff.alerts, newBanners, cfg.siteUrl));
+  await email(formatEmail(diff.alerts, snapshot.summary, cfg.siteUrl, cfg.emailOn));
   await write(key, snapshot);
 
   const c = snapshot.summary.counts;
   log(`${numbers.length} numbers: ${STATUS_ORDER.map((s) => `${s}=${c[s] || 0}`).join(' ')}; ` +
       `${diff.events.length} changes, ${diff.alerts.length} alerts, ${banners.length} fleet banners`);
+  for (const t of TEAMS) {
+    const s = snapshot.summary.teams[t];
+    if (s) log(`${t}: ${s.total} numbers, ${s.refresh_now} to refresh (spam risk), ${s.fix_with_provider} for the provider, ${s.watch} on watch`);
+  }
 }
 
 main().catch((e) => {
