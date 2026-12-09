@@ -88,6 +88,21 @@ real numbers appear on the next run, inside the encrypted snapshot only. On that
 the old hashed entries from the change history and alert throttles, so each real number starts fresh
 (problem numbers show once as new problems).
 
+### Refresh button
+
+The **Refresh** pill (top right) loads the newest data at once. The monitor itself runs hourly, so when
+that is already the newest, Refresh offers a fresh check, and the page then shows the result as soon as it
+lands (about 2 minutes):
+
+- **No setup:** *Run a check on GitHub* opens the workflow page; press *Run workflow* there (needs write
+  access to the repository).
+- **One click from the dashboard:** connect a GitHub
+  [fine-grained token](https://github.com/settings/personal-access-tokens/new) once per device, with
+  repository access to `call-connectivity` only and *Actions: Read and write*. Refresh then starts the
+  check itself. The token stays in that browser (Lock forgets it) and is sent only to `api.github.com`.
+  Browser storage is shared by every GitHub Pages site under the same account, so use a token scoped to
+  this repository and this permission only.
+
 ### Alerts
 
 An **e-mail** goes out when one or more numbers turn **Spam risk**, listing them with their team and the

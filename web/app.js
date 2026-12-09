@@ -37,6 +37,7 @@ const ICONS = {
   alert: '<circle cx="8" cy="8" r="6.2"/><path d="M8 4.8v3.6M8 10.9v.1"/>',
   info: '<circle cx="8" cy="8" r="6.2"/><path d="M8 7.4v3.8M8 5v.1"/>',
   search: '<circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4l3.3 3.3"/>',
+  refresh: '<path d="M13.3 8.6A5.4 5.4 0 1 1 11.6 4"/><path d="M12.2 1.8v2.9H9.3"/>',
   close: '<path d="M4 4l8 8M12 4l-8 8"/>',
   copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.8c0-.7-.6-1.3-1.3-1.3H3.8c-.7 0-1.3.6-1.3 1.3v5.4c0 .7.6 1.3 1.3 1.3h1.7"/>',
   lock: '<rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2"/>',
@@ -45,7 +46,7 @@ const icon = (name, size = 14) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 const LOGO = `<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#1757ac"/><path d="M11.2 7.5c.6 0 1.1.4 1.3 1l1.1 3.4c.2.5 0 1.1-.4 1.4l-1.6 1.2a12 12 0 0 0 5 5l1.2-1.6c.3-.4.9-.6 1.4-.4l3.4 1.1c.6.2 1 .7 1 1.3v2.6c0 .8-.6 1.4-1.4 1.4A15.6 15.6 0 0 1 8.4 8.9c0-.8.6-1.4 1.4-1.4z" fill="#fff"/><circle cx="23" cy="9" r="3.2" fill="#0aac23" stroke="#1757ac" stroke-width="1.4"/></svg>`;
 
-const S = { snap: null, key: null, demo: false, lastAt: null, fetchError: null, team: 'ALL', filter: 'ALL', q: '', sort: null, limit: PAGE, open: null, timers: [] };
+const S = { snap: null, key: null, demo: false, lastAt: null, fetchError: null, team: 'ALL', filter: 'ALL', q: '', sort: null, limit: PAGE, open: null, timers: [], rf: { mode: 'idle' }, pop: null };
 
 const app = document.getElementById('app');
 const tip = document.getElementById('tip');
@@ -137,25 +138,208 @@ function startRefresh() {
   }
 }
 
-async function tick() {
-  if (document.hidden || S.demo || !S.key) return;
-  let env;
-  try { env = await fetchEnvelope(); } catch (e) { S.fetchError = e.message; updateFreshness(); return; }
+/** Fetch the newest published snapshot: 'new' (shown), 'same', or 'locked' (passphrase rotated). Throws if offline. */
+async function pullLatest() {
+  const env = await fetchEnvelope();
   S.fetchError = null;
-  if (!env || env.at === S.lastAt) { updateFreshness(); return; }
+  if (!env || env.at === S.lastAt) { updateFreshness(); return 'same'; }
   try {
     S.snap = await open(S.key, env);
-    S.lastAt = env.at;
-    renderApp(true);
   } catch {
     // The passphrase was rotated: ask for the new one.
     store.del(KEY_STORE);
     S.key = null;
+    stopWatch();
     S.timers.forEach(clearInterval);
     S.timers = [];
     renderGate({ env, error: 'The team passphrase has changed. Enter the new one.' });
+    return 'locked';
+  }
+  S.lastAt = env.at;
+  renderApp(true);
+  return 'new';
+}
+
+async function tick() {
+  if (document.hidden || S.demo || !S.key) return;
+  try { await pullLatest(); } catch (e) { S.fetchError = e.message; updateFreshness(); }
+}
+
+/* ---------- Refresh pill ----------
+   Click: fetch the newest published snapshot. The monitor itself runs hourly, so for truly fresh data the
+   pill can also start a check: with a GitHub token connected on this device it dispatches the workflow
+   straight away; without one it opens GitHub's "Run workflow" page. Either way the page then watches for
+   the new snapshot (a run takes about 2 minutes) and shows it as soon as it lands. */
+const GH_STORE = 'cc.gh.v1';
+const REPO_SLUG = 'pawankumar-bnb/call-connectivity';
+const ACTIONS_URL = `${REPO}/actions/workflows/monitor.yml`;
+const TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
+const WATCH_MS = 6 * 60e3;
+const WATCH_EVERY = 10e3;
+const FRESH_MIN = 3; // a snapshot younger than this is fresh enough: no new check
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clock = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${pad(s % 60)}`; };
+
+function pillHtml() {
+  const { mode, since } = S.rf;
+  const busy = mode === 'loading' || mode === 'watching';
+  const label = { idle: 'Refresh', loading: 'Refreshing…', watching: `Checking… ${clock(Date.now() - since)}`, done: 'Updated' }[mode] || 'Refresh';
+  const title = mode === 'watching' ? 'A fresh check is running (usually about 2 minutes). New data appears here by itself.' : 'Get the latest data';
+  return `<button class="pill ${busy ? 'busy' : ''} ${mode === 'done' ? 'ok' : ''}" id="rf" type="button" aria-haspopup="dialog" aria-expanded="${S.pop ? 'true' : 'false'}" title="${esc(title)}">${icon(mode === 'done' ? 'ok' : 'refresh')}<span>${esc(label)}</span></button>${S.pop ? popHtml() : ''}`;
+}
+
+function popHtml() {
+  const token = store.get(GH_STORE);
+  const at = S.snap?.generatedAt;
+  const next = `${pad((istParts(Date.now()).h + 1) % 24)}:00`;
+  const head = (t) => `<div class="pop-head"><strong>${t}</strong><button class="pop-x" type="button" data-pop-close aria-label="Close">${icon('close', 14)}</button></div>`;
+  let body = '';
+  if (S.pop === 'latest') {
+    body = head('You\'re seeing the latest data') +
+      `<p>Last check at <b>${esc(istTime(at))} IST</b> (${esc(ago(at))}). The monitor runs every hour; the next one is around ${next} IST.</p>` +
+      (token
+        ? `<p>That check is only minutes old, so there is nothing newer yet.</p>
+           <div class="pop-actions"><button class="btn btn-sm" type="button" data-rf="force">Run another check</button><button class="linkish" type="button" data-rf="disconnect">Disconnect GitHub</button></div>`
+        : `<p>Need it fresher? Start a check now; this page picks up the result in about 2 minutes.</p>
+           <div class="pop-actions"><button class="btn btn-sm btn-primary" type="button" data-rf="github">Run a check on GitHub ↗</button><button class="btn btn-sm" type="button" data-rf="connect">Run checks from here</button></div>
+           <p class="small faint">On GitHub, press <b>Run workflow</b>, then the green <b>Run workflow</b> button. Needs write access to the repository.</p>`);
+  } else if (S.pop === 'connect') {
+    body = head('Run checks from this page') +
+      `<p>Connect a GitHub token once on this device. After that, Refresh starts a fresh check by itself.</p>
+       <ol class="small"><li><a href="${TOKEN_URL}" target="_blank" rel="noopener">Create a fine-grained token ↗</a>. Repository access: <i>Only select repositories</i> → <b>call-connectivity</b>. Permissions: <b>Actions → Read and write</b>.</li><li>Paste it here.</li></ol>
+       <form id="gh-form" class="pop-form" autocomplete="off"><label class="sr-only" for="gh-token">GitHub token</label>
+         <input class="input" id="gh-token" type="password" spellcheck="false" placeholder="github_pat_…" required>
+         <div class="error" role="alert">${esc(S.rf.msg || '')}</div>
+         <div class="pop-actions"><button class="btn btn-sm btn-primary" type="submit">Connect and refresh</button><button class="btn btn-sm btn-ghost" type="button" data-pop-close>Cancel</button></div></form>
+       <p class="small faint">Kept in this browser only and sent only to GitHub. Lock forgets it.</p>`;
+  } else if (S.pop === 'watching') {
+    body = head('Fresh check running') +
+      `<p>Started ${clock(Date.now() - S.rf.since)} ago. It usually takes about 2 minutes, and the dashboard updates by itself when it lands.</p>
+       <div class="pop-actions"><a class="btn btn-sm" href="${REPO}/actions" target="_blank" rel="noopener">Watch it on GitHub ↗</a></div>`;
+  } else if (S.pop === 'slow') {
+    body = head('No new data yet') +
+      `<p>Nothing new arrived within ${WATCH_MS / 60e3} minutes. GitHub may still have the run queued, or it was not started.</p>
+       <div class="pop-actions"><a class="btn btn-sm" href="${REPO}/actions" target="_blank" rel="noopener">Check GitHub Actions ↗</a><button class="btn btn-sm" type="button" data-rf="retry">Try again</button></div>`;
+  } else if (S.pop === 'error') {
+    body = head('Couldn\'t refresh') +
+      `<p>${esc(S.rf.msg)}</p><div class="pop-actions"><button class="btn btn-sm" type="button" data-rf="retry">Try again</button>${token ? '<button class="linkish" type="button" data-rf="disconnect">Disconnect GitHub</button>' : ''}</div>`;
+  }
+  return `<div class="pop" role="dialog" aria-label="Refresh">${body}</div>`;
+}
+
+function renderPill() {
+  const slot = $('#rf-slot');
+  if (!slot) return;
+  slot.innerHTML = pillHtml();
+  $('#rf', slot).addEventListener('click', () => onRefresh());
+  slot.querySelectorAll('[data-pop-close]').forEach((el) => el.addEventListener('click', () => { S.pop = null; S.rf.msg = ''; renderPill(); $('#rf')?.focus(); }));
+  slot.querySelectorAll('[data-rf]').forEach((el) => el.addEventListener('click', () => {
+    const a = el.dataset.rf;
+    if (a === 'github') { window.open(ACTIONS_URL, '_blank', 'noopener'); startWatch(); }
+    else if (a === 'connect') { S.pop = 'connect'; renderPill(); $('#gh-token')?.focus(); }
+    else if (a === 'disconnect') { store.del(GH_STORE); S.pop = 'latest'; renderPill(); }
+    else if (a === 'force') { S.pop = null; startCheck(store.get(GH_STORE)); }
+    else if (a === 'retry') { S.pop = null; S.rf = { mode: 'idle' }; onRefresh(); }
+  }));
+  $('#gh-form', slot)?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const token = $('#gh-token').value.trim();
+    if (!token) return;
+    store.set(GH_STORE, token);
+    S.pop = null;
+    S.rf.msg = '';
+    startCheck(token);
+  });
+  if (!S.popBound) { // close the popover on an outside click or Escape
+    // composedPath() is fixed when the click starts, so it still counts clicks on buttons the popover replaced
+    document.addEventListener('click', (e) => { if (S.pop && !e.composedPath().some((el) => el.id === 'rf-slot')) { S.pop = null; renderPill(); } });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.pop) { S.pop = null; renderPill(); $('#rf')?.focus(); } });
+    S.popBound = true;
   }
 }
+
+const setRf = (mode, extra = {}) => { S.rf = { mode, ...extra }; renderPill(); };
+function flashDone() {
+  setRf('done');
+  setTimeout(() => { if (S.rf.mode === 'done') setRf('idle'); }, 2500);
+}
+function fail(msg, badToken = false) {
+  if (badToken) { store.del(GH_STORE); S.pop = 'connect'; } else S.pop = 'error';
+  setRf('idle', { msg });
+}
+
+async function onRefresh({ force = false } = {}) {
+  if (S.rf.mode === 'loading') return;
+  if (S.rf.mode === 'watching') { S.pop = S.pop === 'watching' ? null : 'watching'; renderPill(); return; }
+  S.pop = null;
+  setRf('loading');
+  if (S.demo) {
+    await sleep(700);
+    const { demoSnapshot } = await import('./lib/demo.js');
+    S.snap = demoSnapshot();
+    renderApp(true);
+    return flashDone();
+  }
+  let got;
+  try { got = await pullLatest(); } catch (e) {
+    S.fetchError = e.message;
+    updateFreshness();
+    return fail(`Couldn't load the latest data (${e.message}). Check your connection and try again.`);
+  }
+  if (got === 'locked') return;
+  const token = store.get(GH_STORE);
+  const ageMin = (Date.now() - Date.parse(S.snap.generatedAt)) / 60e3;
+  if (token && (force || ageMin >= FRESH_MIN)) return startCheck(token);
+  if (got === 'new') return flashDone();
+  S.pop = 'latest';
+  setRf('idle');
+}
+
+async function startCheck(token) {
+  setRf('loading');
+  try { await dispatch(token); } catch (e) { return fail(e.message, e.badToken); }
+  startWatch();
+}
+
+/** Start the monitor workflow through GitHub's API with the token connected on this device. */
+async function dispatch(token) {
+  let res;
+  try {
+    res = await fetch(`https://api.github.com/repos/${REPO_SLUG}/actions/workflows/monitor.yml/dispatches`, {
+      method: 'POST',
+      headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ref: 'main' }),
+    });
+  } catch {
+    throw new Error('Couldn\'t reach GitHub. Check your connection and try again.');
+  }
+  if (res.ok) return;
+  const err = new Error(
+    res.status === 401 ? 'GitHub rejected the token: it is wrong or has expired. Connect a new one.'
+      : res.status === 403 || res.status === 404 ? 'That token can\'t run workflows in call-connectivity. It needs access to that repository with Actions: Read and write.'
+        : `GitHub answered ${res.status}. Try again in a minute.`,
+  );
+  err.badToken = [401, 403, 404].includes(res.status);
+  throw err;
+}
+
+function startWatch() {
+  stopWatch();
+  S.pop = null;
+  setRf('watching', { since: Date.now(), baseAt: S.lastAt });
+  S.watch = setInterval(async () => {
+    if (Date.now() - S.rf.since > WATCH_MS) { stopWatch(); S.pop = 'slow'; setRf('idle'); return; }
+    try { await pullLatest(); } catch { /* offline for a moment: keep waiting */ }
+    // done once any newer snapshot is showing (this loop or the regular minute check may have fetched it)
+    if (S.watch && S.lastAt !== S.rf.baseAt) { stopWatch(); flashDone(); }
+  }, WATCH_EVERY);
+  S.watchTick = setInterval(() => {
+    if (S.rf.mode !== 'watching') return;
+    const label = $('#rf span');
+    if (label) label.textContent = `Checking… ${clock(Date.now() - S.rf.since)}`;
+  }, 1000);
+}
+function stopWatch() { clearInterval(S.watch); clearInterval(S.watchTick); S.watch = S.watchTick = null; }
 
 /* ---------- gate screens ---------- */
 function renderGate({ env, error = '' }) {
@@ -277,7 +461,8 @@ function renderApp(isRefresh = false) {
     <div class="top-actions">
       ${S.demo ? '<span class="demo-flag">Demo data</span>' : ''}
       <span class="fresh" id="fresh"></span>
-      ${S.demo ? `<a class="btn btn-sm" href="./">Exit demo</a>` : `<button class="btn btn-ghost btn-sm" id="lock" title="Forget the passphrase on this device">${icon('lock')} Lock</button>`}
+      ${S.demo ? `<a class="btn btn-sm" href="./">Exit demo</a>` : `<button class="btn btn-ghost btn-sm" id="lock" title="Forget the passphrase (and any GitHub token) on this device">${icon('lock')} Lock</button>`}
+      <span class="rf-slot" id="rf-slot"></span>
     </div>
   </div></header>
   <main class="wrap">
@@ -321,6 +506,7 @@ function renderApp(isRefresh = false) {
 
   renderCharts();
   updateFreshness();
+  renderPill();
   bind();
   if (S.open) openDrawer(S.open, { restoreFocus: false });
   if (isRefresh) window.scrollTo(0, y);
@@ -782,7 +968,7 @@ function bind() {
     clearTimeout(qt);
     qt = setTimeout(() => { S.q = q.value; S.limit = PAGE; $('#table').innerHTML = tableHtml(); bindTable(); }, 120);
   });
-  $('#lock')?.addEventListener('click', () => { store.del(KEY_STORE); location.reload(); });
+  $('#lock')?.addEventListener('click', () => { store.del(KEY_STORE); store.del(GH_STORE); location.reload(); });
   app.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', () => openDrawer(el.dataset.open)));
   bindTable();
 }

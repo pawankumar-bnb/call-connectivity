@@ -152,7 +152,34 @@ a { color: var(--accent); }
 .pulse.stale { background: var(--s-watch); animation: none; }
 .pulse.err { background: var(--s-down); animation: none; }
 @keyframes pulse { 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
-@media (prefers-reduced-motion: reduce) { .pulse, .spinner { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .pulse, .spinner, .pill.busy svg { animation: none; } }
+
+/* Refresh pill + popover */
+.rf-slot { position: relative; display: inline-flex; }
+.pill { all: unset; box-sizing: border-box; cursor: pointer; height: 32px; padding: 0 14px 0 11px; border-radius: 999px; display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; white-space: nowrap; color: var(--accent-ink); background: var(--accent); box-shadow: var(--shadow); }
+.pill span { font-variant-numeric: tabular-nums; }
+.pill:hover { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+.pill:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.pill.busy { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
+.pill.busy svg { animation: spin 1s linear infinite; }
+.pill.ok { color: #fff; background: var(--s-ok); }
+.pop { position: absolute; top: calc(100% + 8px); right: 0; z-index: 45; width: min(360px, calc(100vw - 32px)); padding: 14px 16px; display: grid; gap: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-lg); color: var(--text-2); font-size: 13px; line-height: 1.45; white-space: normal; text-align: left; }
+.pop p, .pop ol { margin: 0; }
+.pop ol { padding-left: 18px; display: grid; gap: 4px; }
+.pop b, .pop strong { color: var(--text); }
+.pop a:not(.btn) { color: var(--accent); }
+.pop .small { font-size: 12px; }
+.pop-head { display: flex; align-items: center; gap: 8px; }
+.pop-head strong { flex: 1; font-size: 14px; }
+.pop-x { all: unset; cursor: pointer; display: inline-flex; padding: 4px; border-radius: 6px; color: var(--text-3); }
+.pop-x:hover { background: var(--surface-2); color: var(--text); }
+.pop-x:focus-visible, .linkish:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.pop-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.pop-form { display: grid; gap: 8px; }
+.pop-form .error { margin: 0; min-height: 0; }
+.pop-form .error:empty { display: none; }
+.linkish { all: unset; cursor: pointer; color: var(--accent); font-size: 12.5px; }
+.linkish:hover { text-decoration: underline; }
 
 section { margin-top: 22px; }
 .section-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
@@ -319,7 +346,7 @@ details.how[open] summary::before { transform: rotate(90deg); }
 .tip .row { display: flex; align-items: center; gap: 6px; }
 .tip .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
-.demo-flag { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--s-watch-bg); color: var(--s-watch); font-size: 11.5px; font-weight: 600; }
+.demo-flag { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--s-watch-bg); color: var(--s-watch); font-size: 11.5px; font-weight: 600; }
 footer { margin-top: 28px; color: var(--text-3); font-size: 12px; display: flex; gap: 14px; flex-wrap: wrap; }
 
 /* responsive */
@@ -334,7 +361,7 @@ footer { margin-top: 28px; color: var(--text-3); font-size: 12px; display: flex;
 @media (max-width: 760px) {
   .wrap { padding: 0 16px 40px; }
   .topbar-in { padding: 10px 16px; flex-wrap: wrap; gap: 8px 12px; }
-  .top-actions { margin-left: 0; width: 100%; }
+  .top-actions { margin-left: 0; width: 100%; flex-wrap: wrap; row-gap: 8px; }
   .top-actions > :last-child { margin-left: auto; }
   .brand .sub, .fresh .txt-long { display: none; }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
