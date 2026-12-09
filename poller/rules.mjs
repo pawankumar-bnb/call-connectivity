@@ -43,6 +43,30 @@ export function shapeNumber(row) {
   return out;
 }
 
+/**
+ * When Metabase starts returning real numbers instead of hashes, each number changes identity. Drop the
+ * previous snapshot's history (status, change log, alert throttles) for hashed IDs that are no longer
+ * reported, so the switch doesn't look like numbers vanishing and leave dead entries behind. The real
+ * numbers then start fresh: problem numbers show as new problems, healthy ones quietly appear.
+ * Applies only when fewer numbers are hashed than last time. Returns the (possibly) trimmed snapshot.
+ */
+export function dropVanishedHashes(prev, numbers) {
+  if (!prev?.numbers?.length) return prev;
+  const maskedPrev = prev.numbers.filter((n) => isMasked(n.exo_phone)).length;
+  const maskedNow = numbers.filter((n) => isMasked(n.exo_phone)).length;
+  if (maskedNow >= maskedPrev) return prev;
+  const here = new Set(numbers.map((n) => n.exo_phone));
+  const gone = new Set(prev.numbers.map((n) => n.exo_phone).filter((id) => isMasked(id) && !here.has(id)));
+  if (!gone.size) return prev;
+  return {
+    ...prev,
+    numbers: prev.numbers.filter((n) => !gone.has(n.exo_phone)),
+    events: (prev.events || []).filter((e) => !gone.has(e.num)),
+    alertState: Object.fromEntries(Object.entries(prev.alertState || {}).filter(([k]) => !k.split('|').some((part) => gone.has(part)))),
+    forgotten: gone.size,
+  };
+}
+
 /** Teams in display order. IS = inside-sales agents dialling through Exotel; AI = the AI calling agents. */
 export const TEAMS = ['IS', 'AI'];
 export const TEAM_LABEL = { IS: 'IS team', AI: 'AI calling' };

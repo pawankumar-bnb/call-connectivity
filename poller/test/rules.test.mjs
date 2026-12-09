@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   rowsToObjects, shapeNumber, summarize, diffStatuses, fleetBanners, bannerAlerts, formatMessage, formatPhone, istToMs,
-  formatEmail, displayNumber, isMasked, mailDue,
+  formatEmail, displayNumber, isMasked, mailDue, dropVanishedHashes,
 } from '../rules.mjs';
 import { demoSnapshot } from '../../web/lib/demo.js';
 
@@ -264,4 +264,31 @@ test('mailDue owes each spam-risk number one e-mail per spell, and only marks it
   assert.equal(mailDue(nums, state).due.length, 2);
 
   assert.equal(mailDue(nums, {}, ['SPAM_RISK', 'WATCH']).due.length, 3, 'EMAIL_ON can widen it');
+});
+
+test('switching from hashed to real numbers clears the hashed history instead of keeping dead entries', () => {
+  const h = (c) => c.repeat(64);
+  const prev = {
+    numbers: [n(h('a'), 'SPAM_RISK'), n(h('b'), 'HEALTHY'), n(h('c'), 'DOWN', { team: 'AI' })],
+    events: [{ at: at(10), num: h('a'), from: 'WATCH', to: 'SPAM_RISK' }, { at: at(10), num: h('c'), from: null, to: 'DOWN' }],
+    alertState: { [`${h('a')}|SPAM_RISK`]: at(10), [`mail|${h('a')}|SPAM_RISK`]: at(10), [`recovered|${h('c')}|DOWN`]: at(10), 'fleet|VOLUME_DROP': at(10) },
+    banners: [],
+  };
+  // same hashes again: untouched
+  assert.equal(dropVanishedHashes(prev, prev.numbers), prev);
+
+  // IS numbers unmasked, the AI one still hashed
+  const now = [n('08041230001', 'SPAM_RISK'), n('08041230002', 'HEALTHY'), n(h('c'), 'DOWN', { team: 'AI' })];
+  const p = dropVanishedHashes(prev, now);
+  assert.equal(p.forgotten, 2);
+  assert.deepEqual(p.numbers.map((x) => x.exo_phone), [h('c')]);
+  assert.deepEqual(p.events.map((e) => e.num), [h('c')]);
+  assert.deepEqual(Object.keys(p.alertState).sort(), ['fleet|VOLUME_DROP', `recovered|${h('c')}|DOWN`]);
+
+  // the real numbers start fresh: the spam-risk one is a new problem, the healthy one says nothing
+  const d = diffStatuses(p.numbers, now, p.alertState, at(19));
+  assert.deepEqual(d.events.map((e) => [e.num, e.from, e.to]), [['08041230001', null, 'SPAM_RISK']]);
+  assert.equal(mailDue(now, d.alertState).due.length, 1);
+
+  assert.equal(dropVanishedHashes(null, now), null);
 });

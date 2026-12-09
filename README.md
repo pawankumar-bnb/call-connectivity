@@ -42,7 +42,8 @@ GitHub secrets, never in the code.
 
 All the judgement lives in [`sql/number_health.sql`](sql/number_health.sql), with comments, and with
 its thresholds together in its `cfg` block. The same rules are saved in Metabase as
-[“Exotel caller-number health (live)”](https://metabase.bricknbolt.com/question/12163) for ad-hoc use.
+[“Caller-number health, IS + AI teams (live)”](https://metabase.bricknbolt.com/question/12163) for ad-hoc
+use (changes to it go through Metabase's approval queue).
 
 ## What each status means
 
@@ -83,7 +84,9 @@ If Metabase hides `exo_phone` / `caller_no` from the API key's group, it returns
 instead of the number, and the dashboard and alerts show its first six characters. To see real numbers,
 a Metabase admin unmasks `exotel_legs_details.exo_phone` and `ai_call_details.caller_no` for the group
 the API key belongs to (or issues a key in a group that sees them). Nothing in this repository changes;
-real numbers appear on the next run, inside the encrypted snapshot only.
+real numbers appear on the next run, inside the encrypted snapshot only. On that run the monitor clears
+the old hashed entries from the change history and alert throttles, so each real number starts fresh
+(problem numbers show once as new problems).
 
 ### Alerts
 

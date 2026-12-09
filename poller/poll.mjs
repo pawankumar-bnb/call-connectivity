@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { deriveKey, seal, open } from '../web/lib/crypto.js';
 import {
   rowsToObjects, shapeNumber, shapeTimeline, summarize, diffStatuses, fleetBanners, bannerAlerts,
-  formatMessage, formatEmail, mailDue, istToMs, isMasked, STATUS_ORDER, TEAMS,
+  formatMessage, formatEmail, mailDue, dropVanishedHashes, istToMs, isMasked, STATUS_ORDER, TEAMS,
 } from './rules.mjs';
 import { sendMail } from './mail.mjs';
 
@@ -143,7 +143,7 @@ async function main() {
   }
   const key = await deriveKey(cfg.passphrase);
   const nowIso = new Date().toISOString();
-  const prev = await readPrevious(key);
+  let prev = await readPrevious(key);
 
   let healthRows, timelineRows;
   try {
@@ -171,6 +171,9 @@ async function main() {
   if (masked) {
     annotate('notice', `${masked} of ${numbers.length} caller numbers came back hashed from Metabase, so the dashboard shows short IDs. For real numbers, a Metabase admin must unmask exotel_legs_details.exo_phone and ai_call_details.caller_no for the API key's group.`);
   }
+
+  prev = dropVanishedHashes(prev, numbers);
+  if (prev?.forgotten) log(`${prev.forgotten} hashed numbers are now reported as real numbers: their old history was cleared`);
 
   const lastDialMs = Math.max(...numbers.map((n) => istToMs(n.last_dial)).filter(Number.isFinite));
   const alertState = { ...(prev?.alertState || {}) };
