@@ -270,12 +270,30 @@ export function formatMessage(alerts, banners, siteUrl) {
   return lines.join('\n');
 }
 
+/**
+ * Which numbers the alert e-mail still owes: each number is e-mailed once per spell in an e-mail status.
+ * A `mail|<num>|<status>` mark is set only after a send succeeds (so nothing is lost while e-mail isn't
+ * set up or the server refuses), and refreshed every cycle while the status lasts. Once the number leaves
+ * the status the mark ages out with the other throttle entries (2 days), so a quick flap back is not
+ * e-mailed again but a relapse days later is.
+ * Returns { due: alert-like entries to e-mail, touch: marks to refresh now }.
+ */
+export function mailDue(numbers, alertState, statuses = ['SPAM_RISK']) {
+  const due = [], touch = [];
+  for (const n of numbers) {
+    if (!statuses.includes(n.status)) continue;
+    const key = `mail|${n.exo_phone}|${n.status}`;
+    if (alertState[key]) touch.push(key);
+    else due.push({ kind: 'problem', num: n.exo_phone, team: n.team, to: n.status, reasons: n.reasons || '' });
+  }
+  return { due, touch };
+}
+
 const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 /**
- * The alert e-mail: sent when at least one number newly enters one of `statuses` this cycle (the same
- * once-a-day-per-number throttle as chat alerts). Lists the new ones, then what each team has to refresh.
- * Returns { subject, text, html } or null.
+ * The alert e-mail for the numbers mailDue() says are owed. Lists them, then what each team has to
+ * refresh. Returns { subject, text, html } or null.
  */
 export function formatEmail(alerts, summary, siteUrl, statuses = ['SPAM_RISK']) {
   const fresh = alerts.filter((a) => a.kind === 'problem' && statuses.includes(a.to));
@@ -314,7 +332,7 @@ ${teamRows.map((r) => `<tr><td style="${td}">${escHtml(r.team)}</td><td style="$
 </table>` : ''}
 <p style="margin:0 0 6px">To confirm a label: call a phone that has Truecaller from the number and look at the caller-ID screen. If it shows spam, rest the number for 2–4 weeks or ask the provider to replace it.</p>
 ${siteUrl ? `<p style="margin:12px 0 0"><a href="${escHtml(siteUrl)}" style="color:#1757ac">Open the dashboard</a></p>` : ''}
-<p style="margin:16px 0 0;color:#868c96;font-size:12px">Sent by the caller-number monitor. You get one e-mail per number per day at most.</p>
+<p style="margin:16px 0 0;color:#868c96;font-size:12px">Sent by the caller-number monitor. Each number is e-mailed once when it turns ${escHtml(what)}; you hear about it again only if it relapses after 2+ days out.</p>
 </body></html>`;
   return { subject, text, html };
 }

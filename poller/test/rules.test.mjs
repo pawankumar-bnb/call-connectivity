@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   rowsToObjects, shapeNumber, summarize, diffStatuses, fleetBanners, bannerAlerts, formatMessage, formatPhone, istToMs,
-  formatEmail, displayNumber, isMasked,
+  formatEmail, displayNumber, isMasked, mailDue,
 } from '../rules.mjs';
 import { demoSnapshot } from '../../web/lib/demo.js';
 
@@ -237,3 +237,31 @@ test('formatEmail fires only for new spam-risk numbers and lists team totals', (
   assert.match(down.subject, /1 caller number moved to a problem status \(1 IS\)/);
 });
 
+
+test('mailDue owes each spam-risk number one e-mail per spell, and only marks it after a send', () => {
+  const nums = [n('1', 'SPAM_RISK', { team: 'IS' }), n('2', 'WATCH'), n('3', 'SPAM_RISK', { team: 'AI' })];
+  let state = {};
+  let m = mailDue(nums, state);
+  assert.deepEqual(m.due.map((a) => [a.num, a.team, a.to]), [['1', 'IS', 'SPAM_RISK'], ['3', 'AI', 'SPAM_RISK']]);
+  assert.deepEqual(m.touch, []);
+
+  // e-mail not configured / failed: nothing is marked, so the next run owes the same e-mail
+  assert.equal(mailDue(nums, state).due.length, 2);
+
+  // sent: marks set, next run owes nothing and just refreshes the marks
+  for (const a of m.due) state[`mail|${a.num}|${a.to}`] = at(11);
+  m = mailDue(nums, state);
+  assert.equal(m.due.length, 0);
+  assert.deepEqual(m.touch.sort(), ['mail|1|SPAM_RISK', 'mail|3|SPAM_RISK']);
+
+  // a new number turning spam risk is owed on its own
+  m = mailDue([...nums, n('4', 'SPAM_RISK')], state);
+  assert.deepEqual(m.due.map((a) => a.num), ['4']);
+
+  // after it has been out of spam risk for 2+ days the mark is pruned, so a relapse is e-mailed again
+  const later = new Date(Date.parse(at(11)) + 3 * 864e5).toISOString();
+  state = diffStatuses(nums, nums, state, later).alertState;
+  assert.equal(mailDue(nums, state).due.length, 2);
+
+  assert.equal(mailDue(nums, {}, ['SPAM_RISK', 'WATCH']).due.length, 3, 'EMAIL_ON can widen it');
+});

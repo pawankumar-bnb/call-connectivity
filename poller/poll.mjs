@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { deriveKey, seal, open } from '../web/lib/crypto.js';
 import {
   rowsToObjects, shapeNumber, shapeTimeline, summarize, diffStatuses, fleetBanners, bannerAlerts,
-  formatMessage, formatEmail, istToMs, isMasked, STATUS_ORDER, TEAMS,
+  formatMessage, formatEmail, mailDue, istToMs, isMasked, STATUS_ORDER, TEAMS,
 } from './rules.mjs';
 import { sendMail } from './mail.mjs';
 
@@ -102,15 +102,18 @@ async function notify(text) {
   }
 }
 
+/** Returns true only when the e-mail was handed to the mail server. */
 async function email(message) {
-  if (!message) return;
-  if (!cfg.smtp.user || !cfg.smtp.pass) { log('e-mail ready but SMTP_USER / SMTP_PASS are not set'); return; }
-  if (cfg.dryRun) { log('dry run: e-mail not sent'); return; }
+  if (!message) return false;
+  if (!cfg.smtp.user || !cfg.smtp.pass) { log('e-mail ready but SMTP_USER / SMTP_PASS are not set (it will go out once they are)'); return false; }
+  if (cfg.dryRun) { log('dry run: e-mail not sent'); return false; }
   try {
     const r = await sendMail({ ...cfg.smtp, ...message });
     log(`e-mail sent to ${r.recipients} recipient${r.recipients === 1 ? '' : 's'}`);
+    return true;
   } catch (e) {
-    annotate('warning', `e-mail not sent: ${e.message}`);
+    annotate('warning', `e-mail not sent (will retry next run): ${e.message}`);
+    return false;
   }
 }
 
@@ -196,7 +199,12 @@ async function main() {
   };
 
   await notify(formatMessage(diff.alerts, newBanners, cfg.siteUrl));
-  await email(formatEmail(diff.alerts, snapshot.summary, cfg.siteUrl, cfg.emailOn));
+
+  const mail = mailDue(numbers, diff.alertState, cfg.emailOn);
+  for (const k of mail.touch) diff.alertState[k] = nowIso;
+  if (await email(formatEmail(mail.due, snapshot.summary, cfg.siteUrl, cfg.emailOn))) {
+    for (const a of mail.due) diff.alertState[`mail|${a.num}|${a.to}`] = nowIso;
+  }
   await write(key, snapshot);
 
   const c = snapshot.summary.counts;

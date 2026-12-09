@@ -87,8 +87,10 @@ real numbers appear on the next run, inside the encrypted snapshot only.
 
 ### Alerts
 
-An **e-mail** goes out when one or more numbers newly turn **Spam risk**, listing them with their team and
-the reason, plus each team's refresh count. A message goes to Slack and/or Google Chat (if set up) when a
+An **e-mail** goes out when one or more numbers turn **Spam risk**, listing them with their team and the
+reason, plus each team's refresh count. Each number is e-mailed once per spell (again only if it relapses
+after 2+ days out), and only counts as e-mailed once the mail server accepts it: numbers already on spam
+risk when e-mail is first set up all arrive in the first e-mail. A message goes to Slack and/or Google Chat (if set up) when a
 number becomes Down, Connectivity issue or Spam risk.
 The same number re-alerts at most once an hour (Down), every 3 hours (Connectivity) or once a day
 (Spam risk), unless a recovery was announced in between. A recovery is announced once the number has
