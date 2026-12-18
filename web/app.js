@@ -620,10 +620,8 @@ function tableHtml() {
     return `<th scope="col" class="${cls || ''}" aria-sort="${ariaSort}"><button data-sort="${k}">${label}<span class="arrow">${on ? (S.sort.dir > 0 ? '▲' : '▼') : '↕'}</span></button></th>`;
   }).join('');
   const body = rows.slice(0, S.limit).map((n) => {
-    const enough = (n.rang_today ?? n.dials_today ?? 0) >= 12;
-    const ansBad = enough && n.answer_pct_today !== null && n.answer_pct_normal && n.answer_pct_today <= 0.7 * n.answer_pct_normal;
     const failBad = (n.dials_today || 0) >= 15 && n.fail_pct_today !== null && n.fail_pct_today >= (n.fail_pct_normal || 0) + 10;
-    const d3Bad = n.answer_pct_3d !== null && n.answer_pct_days4_28 && n.answer_pct_3d <= 0.75 * n.answer_pct_days4_28 && (n.rang_3d ?? n.dials_3d ?? 0) >= 30;
+    const d3Bad = n.answer_pct_3d !== null && n.answer_pct_days8_28 && n.answer_pct_3d <= 0.75 * n.answer_pct_days8_28 && (n.rang_3d ?? n.dials_3d ?? 0) >= 30;
     const d7Bad = n.answer_pct_7d !== null && n.answer_pct_fleet_7d && n.answer_pct_7d <= 0.65 * n.answer_pct_fleet_7d && (n.rang_7d ?? n.dials_7d ?? 0) >= 50;
     const last = n.last_dial ? `last call ${isToday(n.last_dial) ? istTime(n.last_dial) : ago(n.last_dial)}` : '';
     const why = n.reasons ? esc(n.reasons) : `<span class="faint">${n.status === 'IDLE' ? 'No calls today' : n.status === 'LOW_VOLUME' ? 'Too few calls today to judge' : 'Nothing unusual'}</span>`;
@@ -632,9 +630,9 @@ function tableHtml() {
       <td class="c-status">${badge(n.status)}</td>
       <td class="c-why"><div class="why">${why}</div></td>
       <td class="num c-metric" data-label="Calls today">${int(n.dials_today)}</td>
-      <td class="c-metric" data-label="Answered today">${vsCell(n.answer_pct_today, n.answer_pct_normal, 'normal', ansBad)}</td>
+      <td class="c-metric" data-label="Answered today">${vsCell(n.answer_pct_today, n.answer_pct_normal, 'normal', false)}</td>
       <td class="c-metric" data-label="Failed today">${vsCell(n.fail_pct_today, n.fail_pct_normal, 'normal', failBad)}</td>
-      <td class="c-metric" data-label="3 days">${vsCell(n.answer_pct_3d, n.answer_pct_days4_28, 'was', d3Bad)}</td>
+      <td class="c-metric" data-label="3 days">${vsCell(n.answer_pct_3d, n.answer_pct_days8_28, 'normal', d3Bad)}</td>
       <td class="c-metric" data-label="7 days">${vsCell(n.answer_pct_7d, n.answer_pct_fleet_7d, 'team', d7Bad)}</td>
       <td class="c-trend">${spark(n)}</td>
     </tr>`;
@@ -679,12 +677,12 @@ function howHtml() {
   const def = (st, text) => `<div>${badge(st)}</div><div>${text}</div>`;
   return `<details class="card how"><summary>How each status is decided</summary><div class="how-body">
     <p><b>IS team</b> numbers are judged on the <b>customer leg</b> of their Exotel calls (the leg where the customer sees our ExoPhone). <b>AI calling</b> numbers are judged on the AI agents' outbound calls (ai_call_details), with the provider's result codes mapped to the same outcomes. Calls cancelled before the customer answered are left out.</p>
-    <p>Two rates, kept apart: the <b>failure rate</b> (calls the network could not deliver, out of all calls) for connectivity, and the <b>answer rate</b> (answered, out of calls that actually rang) for spam. Each is compared with <b>that number's own normal</b> and with <b>the rest of its team</b>, and only flagged when the gap is too big to be chance.</p>
+    <p>Two rates, kept apart: the <b>failure rate</b> (calls the network could not deliver, out of all calls) for connectivity, and the <b>answer rate</b> (answered, out of calls that actually rang) for spam. Spam checks look only at the <b>last 3 and 7 days</b>, compared with <b>that number's own normal</b> (its answer rate 8–28 days ago) and with <b>the rest of its team</b>. A drop only counts when it is too big to be chance.</p>
     <div class="status-defs">
       ${def('DOWN', '8 or more failed calls in a row to at least 5 different customers in the last 30 minutes, or 80% of the last hour\'s calls failed. The number is not getting through. Move agents off it now.')}
       ${def('CONNECTIVITY', 'Failures today at least double the number\'s normal, many calls rejected by the network instantly (under 5 seconds), or half its calls failing all week while the rest of the team is fine. Typical of a carrier routing problem, a provisioning error, or an operator restricting the number.')}
-      ${def('SPAM_RISK', 'Customers answer this number clearly less than before: last 3 days or last 7 days at 75% or less of its earlier rate, today at 60% or less of its normal, a 7-day rate at 65% or less of the rest of its team, 15 calls in a row that rang with no answer, or a jump in rejected (busy) calls. This is the pattern a spam label on Truecaller or the phone\'s own spam filter produces. These numbers are the ones to refresh.')}
-      ${def('WATCH', 'A milder version of any of the above. Nothing to do yet; it turns red if it gets worse.')}
+      ${def('SPAM_RISK', 'Any one of three checks: (1) answer rate over the last 3 days is 75% or less of its normal (30+ calls that rang); (2) the same over the last 7 days (50+ calls that rang); (3) its 7-day answer rate is 65% or less of the rest of its team. This is the pattern a spam label on Truecaller or the phone\'s own spam filter produces. These numbers are the ones to refresh.')}
+      ${def('WATCH', 'The same three checks at a milder level: 85% or less of its normal, or 80% or less of the rest of its team. Nothing to do yet; it turns red if it gets worse.')}
       ${def('HEALTHY', 'Enough calls today and nothing unusual.')}
       ${def('LOW_VOLUME', 'Fewer than 15 calls today: too few to judge today\'s rates (3- and 7-day checks still apply).')}
       ${def('IDLE', 'Not dialled today. Spam checks from the last few days still apply.')}
@@ -875,8 +873,8 @@ function openDrawer(num, { restoreFocus = true } = {}) {
           ${stat('Talk time', duration(n.talk_seconds_today))}
         </div></div>
         <div><h3>Longer view</h3><div class="stat-grid">
-          ${stat('Answered, last 3 days', pct(n.answer_pct_3d), `days 4–28: ${pct(n.answer_pct_days4_28)}`)}
-          ${stat('Answered, last 7 days', pct(n.answer_pct_7d), n.answer_pct_days8_28 !== null && n.answer_pct_days8_28 !== undefined ? `days 8–28: ${pct(n.answer_pct_days8_28)} · team ${pct(n.answer_pct_fleet_7d)}` : `rest of team ${pct(n.answer_pct_fleet_7d)}`)}
+          ${stat('Answered, last 3 days', pct(n.answer_pct_3d), `normal ${pct(n.answer_pct_days8_28)}${n.normal_from_team ? ' (team)' : ''}`)}
+          ${stat('Answered, last 7 days', pct(n.answer_pct_7d), `normal ${pct(n.answer_pct_days8_28)}${n.normal_from_team ? ' (team)' : ''} · rest of team ${pct(n.answer_pct_fleet_7d)}`)}
           ${n.fail_pct_7d !== null && n.fail_pct_7d !== undefined ? stat('Failed, last 7 days', pct(n.fail_pct_7d), `rest of team ${pct(n.fail_pct_fleet_7d)}`) : ''}
           ${stat('Failed in a row', int(n.fail_streak), `${int(n.streak_callees)} customers`)}
           ${stat('Rang unanswered in a row', int(n.rang_streak))}
@@ -884,9 +882,9 @@ function openDrawer(num, { restoreFocus = true } = {}) {
         <div><h3>Answer rate by day</h3><div id="dr-ans"></div></div>
         <div><h3>Failure rate by day</h3><div id="dr-fail"></div></div>
         <dl class="kv">
-          <dt>"Normal" means</dt><dd>${n.own_normal ? 'this number, same hours, previous 7 days' : `the ${esc(teamLabel(teamOf(n)))} as a whole (this number has too little history)`}</dd>
+          <dt>"Normal" means</dt><dd>3- and 7-day checks: ${n.normal_from_team ? `the ${esc(teamLabel(teamOf(n)))}'s answer rate 8–28 days ago (this number has too little history)` : 'this number\'s answer rate 8–28 days ago'}. Today's figures: ${n.own_normal ? 'this number' : 'its team'}, same hours, previous 7 days.</dd>
           <dt>Calls in windows</dt><dd>${int(n.dials_3d)} last 3 days · ${int(n.dials_7d)} last 7 days${n.rang_7d !== undefined ? ` (${int(n.rang_7d)} rang)` : ''}</dd>
-          ${n.z_today !== null || n.z_3d !== null ? `<dt>Significance (z)</dt><dd>today ${n.z_today ?? '–'} · failures ${n.z_fail ?? '–'} · 3-day ${n.z_3d ?? '–'}${n.z_7d !== undefined ? ` · 7-day ${n.z_7d ?? '–'}` : ''} · vs team ${n.z_fleet ?? '–'}</dd>` : ''}
+          ${n.z_today !== null || n.z_3d !== null ? `<dt>Significance (z)</dt><dd>3-day ${n.z_3d ?? '–'} · 7-day ${n.z_7d ?? '–'} · vs team ${n.z_fleet ?? '–'} · failures today ${n.z_fail ?? '–'}</dd>` : ''}
         </dl>
       </div>
     </aside>`;

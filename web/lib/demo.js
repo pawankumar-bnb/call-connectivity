@@ -46,11 +46,11 @@ export function demoSnapshot(now = Date.now()) {
         fail = normalFail * 2.4; ans = normalAns * 0.7;
         reasons = `Failures ${Math.round(fail * 100)}% today (normal ${Math.round(normalFail * 100)}%)`;
       } else if (status === 'SPAM_RISK') {
-        ans = normalAns * 0.45; ans3 = normalAns * 0.5; ans7 = 0.16; rangStreak = 14 + Math.floor(r() * 12);
-        reasons = `3-day answer rate ${Math.round(ans3 * 100)}% (was ${Math.round(normalAns * 100)}%) · ${rangStreak} calls rang unanswered in a row`;
+        ans = normalAns * 0.45; ans3 = normalAns * 0.5; ans7 = normalAns * 0.62; rangStreak = 14 + Math.floor(r() * 12);
+        reasons = `3-day answer rate ${Math.round(ans3 * 100)}% (normal ${Math.round(normalAns * 100)}%) · 7-day answer rate ${Math.round(ans7 * 100)}% (normal ${Math.round(normalAns * 100)}%)`;
       } else if (status === 'WATCH') {
         ans3 = normalAns * 0.74; ans7 = 0.23;
-        reasons = i % 2 ? `7-day answer rate ${Math.round(ans7 * 100)}% vs rest of ${team} 37%` : `3-day answer rate ${Math.round(ans3 * 100)}% (was ${Math.round(normalAns * 100)}%)`;
+        reasons = i % 2 ? `7-day answer rate ${Math.round(ans7 * 100)}% vs rest of ${team} 37%` : `3-day answer rate ${Math.round(ans3 * 100)}% (normal ${Math.round(normalAns * 100)}%)`;
       }
       const f = Math.round(d * fail), a = Math.min(d - f, Math.round((d - f) * ans));
       const b = Math.round(d * 0.02);
@@ -73,9 +73,9 @@ export function demoSnapshot(now = Date.now()) {
         talk_seconds_today: a * 70, dials_hour: Math.round(d / 6), answered_hour: Math.round(a / 6), failed_hour: Math.round(f / 6),
         answer_pct_today: d - f ? (100 * a) / (d - f) : null, answer_pct_normal: 100 * normalAns, answer_pct_fleet_today: 37.4,
         fail_pct_today: d ? (100 * f) / d : null, fail_pct_normal: 100 * normalFail, busy_pct_today: d ? (100 * b) / d : null,
-        answer_pct_3d: 100 * ans3, answer_pct_days4_28: 100 * normalAns, answer_pct_7d: 100 * ans7, answer_pct_fleet_7d: 37.1,
-        dials_3d: 150, dials_days4_28: 900, dials_7d: 320, dials_normal_window: 200, own_normal: true,
-        z_today: null, z_fail: null, z_3d: null, z_fleet: null,
+        answer_pct_3d: 100 * ans3, answer_pct_days8_28: 100 * normalAns, normal_from_team: false, answer_pct_7d: 100 * ans7, answer_pct_fleet_7d: 37.1,
+        dials_3d: 150, rang_days8_28: 900, dials_7d: 320, dials_normal_window: 200, own_normal: true,
+        z_today: null, z_fail: null, z_3d: null, z_7d: null, z_fleet: null,
         fail_streak: failStreak, streak_callees: callees, rang_streak: rangStreak,
         last_dial: istString(lastDial), last_answer: istString(lastDial - r() * 40 * 60e3), trend,
       });

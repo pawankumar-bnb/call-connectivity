@@ -221,7 +221,7 @@ test('formatEmail fires only for new spam-risk numbers and lists team totals', (
   assert.equal(formatEmail([{ kind: 'recovered', num: '1', team: 'IS', from: 'DOWN', to: 'SPAM_RISK' }], summary, ''), null);
 
   const m = formatEmail([
-    { kind: 'problem', num: '08041234567', team: 'IS', to: 'SPAM_RISK', reasons: '3-day answer rate 12% (was 30%) <b>' },
+    { kind: 'problem', num: '08041234567', team: 'IS', to: 'SPAM_RISK', reasons: '3-day answer rate 12% (normal 30%) <b>' },
     { kind: 'problem', num: HASH, team: 'AI', to: 'SPAM_RISK', reasons: '7-day answer rate 9% vs rest of AI 20%' },
   ], summary, 'https://x.test/dash');
   assert.equal(m.subject, '2 caller numbers moved to spam risk (1 IS, 1 AI)');

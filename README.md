@@ -55,17 +55,18 @@ before the customer answered are left out of every rate.
 
 Two rates, kept apart so a broken line isn't mistaken for a spam label: the **failure rate** (failed ÷ all
 calls) drives connectivity checks, and the **answer rate** (answered ÷ calls that actually rang) drives
-spam checks. “Normal” means *this number, the same hours of the day, over the previous 7 days*; a number
-with too little history is compared with its team instead. “Rest of team” comparisons leave the number
-itself out. A rate is only flagged when the gap is too big to be chance (a binomial z-score), so a quiet
-number isn't flagged over a handful of calls.
+spam checks. Spam checks use only the **last 3 and 7 days**, compared with the number's **normal** (its own
+answer rate 8–28 days ago, or its team's when it had under 50 calls that rang then) and with the **rest of
+its team** (the number itself left out). Today's connectivity checks compare with *the same hours of the
+day over the previous 7 days*. A rate is only flagged when the gap is too big to be chance (a binomial
+z-score), so a quiet number isn't flagged over a handful of calls.
 
 | Status | Rule (any one is enough) | What to do |
 |---|---|---|
 | 🔴 **Down** | 8+ failed calls in a row to 5+ different customers, the last within 30 min · or 80% of the last hour's calls failed (8+ calls) | Move agents off the number now; test-call it; raise a ticket with the provider |
 | 🟠 **Connectivity issue** | Failures today ≥ 2× normal (and +15 pts, z ≥ 3) · many calls rejected by the network within 5 s · or 50%+ of the week's calls failing while the rest of the team is 25+ pts lower | Usually a carrier or operator restriction, or a provisioning error: ask the provider |
-| 🟣 **Spam risk** | Answer rate, last 3 days ≤ 75% of days 4–28 · last 7 days ≤ 75% of days 8–28 · today ≤ 60% of normal · 7-day rate ≤ 65% of the rest of the team · 15 calls in a row rang with no answer · a jump in rejected (busy) calls (each with z ≤ −2) | **Refresh:** check it on a phone with Truecaller; rest it 2–4 weeks or ask the provider to replace it |
-| 🟡 **Watch** | A milder version of any of the above | Nothing yet; it turns red if it gets worse |
+| 🟣 **Spam risk** | Any of three checks (each with z ≤ −2): **1.** answer rate over the last 3 days ≤ 75% of normal (30+ calls rang) · **2.** last 7 days ≤ 75% of normal (50+ calls rang) · **3.** 7-day answer rate ≤ 65% of the rest of the team (50+ calls rang) | **Refresh:** check it on a phone with Truecaller; rest it 2–4 weeks or ask the provider to replace it |
+| 🟡 **Watch** | The same three checks, milder (z ≤ −1.5): ≤ 85% of normal, or ≤ 80% of the rest of the team | Nothing yet; it turns red if it gets worse |
 | 🟢 **Healthy** | 15+ calls today and nothing unusual | – |
 | ⚪ **Low volume** | Under 15 calls today: too few to judge today (3- and 7-day checks still apply) | – |
 | ⏸ **Idle** | Not dialled today | – |
@@ -76,7 +77,9 @@ incident), when call volume collapses against last week, or when no new calls ha
 
 Backtest on the last 14 days of data: 13 numbers had runs of 8+ failed calls in a row (the longest was
 60), which is the outage pattern the **Down** rule catches. On 9 Dec 2026 the eased spam rules flagged 11
-numbers (10 IS, 1 AI) where the first version flagged 1.
+numbers (10 IS, 1 AI) where the first version flagged 1. On 18 Dec 2026 the rules were cut to the three
+3- and 7-day checks above; on that day's data they flagged 4 numbers as spam risk and 31 as watch (the
+previous rules: 2 and 33).
 
 ### Hidden numbers (`#a1b2c3`)
 
